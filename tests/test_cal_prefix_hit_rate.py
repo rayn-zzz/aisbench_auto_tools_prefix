@@ -150,6 +150,12 @@ class CacheSnapshotTests(unittest.TestCase):
         text = '\n'.join(line + ' 1796200000000' for line in samples().splitlines()) + '\n'
         self.assertEqual(self.snapshot(text), ({0: 100}, {0: 80}, {0: 20}, {0: 10}))
 
+    def test_whitespace_between_metric_name_and_labels_is_supported(self):
+        for whitespace in (' ', '\t'):
+            with self.subTest(whitespace=repr(whitespace)):
+                text = samples().replace('{', whitespace + '{')
+                self.assertEqual(self.snapshot(text), ({0: 100}, {0: 80}, {0: 20}, {0: 10}))
+
     def test_escaped_model_label_matches_exact_alias(self):
         model = 'model"name\\part'
         self.assertEqual(self.snapshot(samples(model), model), ({0: 100}, {0: 80}, {0: 20}, {0: 10}))

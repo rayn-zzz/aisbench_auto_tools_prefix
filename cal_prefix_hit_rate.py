@@ -12,7 +12,7 @@ _COUNTER_NAMES = (
     'vllm:external_prefix_cache_hits_total',
 )
 _COUNTER_INDEX = {name: index for index, name in enumerate(_COUNTER_NAMES)}
-_SAMPLE = re.compile(r'^([^{}\s]+)\{(.*)\}\s+(\S+)(?:\s+[+-]?[0-9]+)?\s*$')
+_SAMPLE = re.compile(r'^([^{}\s]+)\s*\{(.*)\}\s+(\S+)(?:\s+[+-]?[0-9]+)?\s*$')
 _LABEL = re.compile(r'\s*([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\[\\n"])*)"\s*(?:,|$)')
 # Prometheus 的有限数值范围；保留十进制整数，不经二进制 float 转换。
 _MAX_COUNTER = Decimal('1.7976931348623157e308')
