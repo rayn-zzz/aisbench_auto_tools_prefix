@@ -186,8 +186,7 @@ def _fetch_pod_metrics(pod):
     else:
         # IPv4 格式: ip:port
         ip, port = pod.split(":")
-    query_token, query_external = get_prefix_queries_total(ip, port)
-    hit_token, hit_external = get_prefix_hits_total(ip, port)
+    query_token, query_external, hit_token, hit_external = get_prefix_cache_snapshot(ip, port, MODEL_NAME)
     return pod, query_token, query_external, hit_token, hit_external
 
 def get_pod_metrics_info(pod_info):

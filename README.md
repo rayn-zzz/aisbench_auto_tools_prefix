@@ -58,6 +58,12 @@ OUTPUT_DIR = "./outputs/default"
 POD_INFO = []
 ```
 
+缓存计数按 `MODEL_NAME` 精确匹配 `/metrics` 中的 `model_name` 标签；两者应保持一致。
+每个节点的一次采样只发送一次请求，同时读取 normal/external 的 queries 和 hits。
+缺失的指标保持空值，由现有命中率统计跳过，不会补成零命中。
+单独调用 `get_prefix_queries_total` 或 `get_prefix_hits_total` 时仍可省略模型名，
+但仅接受单模型响应；多模型响应需显式传入 `model_name`。
+
 ## 二、参数详解
 
 `python3 aisbench_test.py --help`可查看所有参数
