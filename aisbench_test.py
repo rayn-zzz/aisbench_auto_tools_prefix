@@ -31,6 +31,8 @@ def parse_arguments():
     parser.add_argument("--repeat_rate", type=str, default="0", help="dataset repeat rate")
     parser.add_argument("--prefix_test", action='store_true', default=False, help="test prefix dataset firstly")
     parser.add_argument("--seed", type=int, default=1, help="dataset random seed")
+    parser.add_argument("--prefix_seed", type=int, default=None,
+                        help="replay a GSM8K question for a fixed-length, 100% single prefix")
     parser.add_argument("--dp", type=int, default=1, help="dp size")
     parser.add_argument("--length_mean", type=int, default=None, help="gaussian mean for variable length")
     parser.add_argument("--length_std", type=float, default=None, help="gaussian std for variable length")
@@ -40,7 +42,17 @@ def parse_arguments():
                         help="clear the corpus usage record (picked_ids.txt) before generating")
     parser.add_argument("--reverse_dataset", action='store_true', default=False,
                         help="generate a reversed-order dataset copy (block = prefix_num)")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.prefix_seed is not None:
+        if (args.dataset != "none" or args.dataset_type != "prefix_cache"
+                or args.prefix_num != 1 or parse_prefix_ratio(args.repeat_rate) != 1.0
+                or any(v is not None for v in (args.length_mean, args.length_std,
+                                               args.length_min, args.length_max))):
+            parser.error("--prefix_seed requires a generated fixed-length prefix_cache "
+                         "dataset with --prefix_num 1 and --repeat_rate 1.0")
+        if args.reset_corpus:
+            parser.error("--prefix_seed does not use the corpus history; omit --reset_corpus")
+    return args
 
 def symlink_force(target, link_name):
     logging.info(f"make symlink: {link_name} ==> {target}")
@@ -54,7 +66,7 @@ def symlink_force(target, link_name):
             raise e
 
 def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_path, prefix_num, repeat_rate, seed,
-                         length_mean=None, length_std=None, length_min=None, length_max=None):
+                         length_mean=None, length_std=None, length_min=None, length_max=None, *, prefix_seed=None):
     if not os.path.exists(dataset_path):
         logging.warning(f"dataset work path {dataset_path} not exist. creating it automatically.")
         os.makedirs(dataset_path, exist_ok=True)
@@ -63,7 +75,7 @@ def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_
     base_name = os.path.basename(os.path.normpath(model_path))
     if dataset_type == "prefix_cache":
         prefix_jsonl_path, dataset_jsonl_path = create_multi_prefix_dataset(model_path,input_len,data_num,dataset_path,1,dp,repeat_rate,seed,prefix_num,
-                                                                             length_mean, length_std, length_min, length_max)
+                                                                             length_mean, length_std, length_min, length_max, prefix_seed=prefix_seed)
         logging.info("[完成] 数据集已生成：")
         logging.info(f"  - 公共前缀：{prefix_jsonl_path}  (行数={dp*prefix_num})")
         logging.info(f"  - 数据集：  {dataset_jsonl_path} (行数={data_num})")
@@ -430,7 +442,7 @@ if __name__ == '__main__':
 
     if dataset_path_input == "none":
         src_file_prefix,src_file_data = create_gsm8k_dataset(dataset_type, input_len, data_num, MODEL_PATH, DATASET_PATH, prefix_num, repeat_rate, seed,
-                                                              length_mean, length_std, length_min, length_max)
+                                                              length_mean, length_std, length_min, length_max, prefix_seed=args.prefix_seed)
     else:
         # 指定数据集路径逻辑
         if not os.path.exists(dataset_path_input):
