@@ -38,6 +38,8 @@ def parse_arguments():
     parser.add_argument("--prefix_test", action='store_true', default=False, help="test prefix dataset firstly")
     parser.add_argument("--seed", type=int, default=1, help="dataset random seed")
     parser.add_argument("--dp", type=int, default=1, help="dp size")
+    parser.add_argument("--warmup_output_len", type=int, default=1,
+                        help="prefix-warmup output length; 1 keeps legacy, >0 uses N, <=0 follows --output_len")
     parser.add_argument("--length_mean", type=int, default=None, help="gaussian mean for variable length")
     parser.add_argument("--length_std", type=float, default=None, help="gaussian std for variable length")
     parser.add_argument("--length_min", type=int, default=None, help="min length for uniform range or gaussian clip")
@@ -628,6 +630,7 @@ if __name__ == '__main__':
     dataset_type = args.dataset_type
     seed = args.seed
     dp = args.dp
+    warmup_output_len = args.warmup_output_len
     length_mean = args.length_mean
     length_std = args.length_std
     length_min = args.length_min
@@ -804,7 +807,8 @@ if __name__ == '__main__':
             logging.info(f"[开始] 前缀数据集测试")
             # 前缀测试: request rate 固定为 0
             warmup_concurrency = prefix_num if dp == 1 else dp
-            modify_aisbench_api(str(warmup_concurrency), "1", request_rate_param="0")
+            warmup_output = str(warmup_output_len) if warmup_output_len > 0 else str(output_len)
+            modify_aisbench_api(str(warmup_concurrency), warmup_output, request_rate_param="0")
             dst_file = generate_test_dataset(src_file_prefix, dst_dir)
 
             # 命中率计算
