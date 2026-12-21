@@ -57,7 +57,8 @@ def parse_arguments():
     parser.add_argument("--generate-only", action='store_true', default=False,
                         help="generate dataset (sig-idempotent) then print dataset=/prefix=/h_eff= and exit")
     parser.add_argument("--dataset-out", type=str, default="none",
-                        help="output dir for --generate-only (fixed names full.jsonl/prefix.jsonl)")
+                        help="output dir for --generate-only (fixed names full.jsonl/prefix.jsonl; "
+                             "ordinary hit=0 warmup uses full.jsonl/warmup.jsonl)")
     return parser.parse_args()
 
 def symlink_force(target, link_name):
@@ -89,12 +90,11 @@ def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_
                                                                              length_mean, length_std, length_min, length_max,
                                                                              **_mix_kw)
         logging.info("[完成] 数据集已生成：")
-        if length_mix:
-            _rows = 0
-            if prefix_jsonl_path:
-                with open(prefix_jsonl_path, encoding="utf-8", errors="replace") as _fh:
-                    _rows = sum(1 for _line in _fh if _line.strip())
-        else:
+        _rows = 0
+        if prefix_jsonl_path:
+            with open(prefix_jsonl_path, encoding="utf-8", errors="replace") as _fh:
+                _rows = sum(1 for _line in _fh if _line.strip())
+        elif not length_mix:
             _rows = dp_eff * prefix_num
         logging.info(f"  - 公共前缀：{prefix_jsonl_path or '(无：全档 h=0 退化)'}  (行数={_rows})")
         logging.info(f"  - 数据集：  {dataset_jsonl_path} (行数={data_num})")
@@ -431,7 +431,8 @@ def tokenizer_fingerprint(model_path):
     return "|".join(parts) if parts else "path:%s" % model_path
 
 
-def compute_mix_sig(summary, prefix_mode, dp, prefix_num, seed, data_num, repeat_rate, model_path):
+def compute_mix_sig(summary, prefix_mode, dp, prefix_num, seed, data_num, repeat_rate, model_path,
+                    ordinary_warmup=False):
     payload = {
         "tiers": [{k: t[k] for k in ("L", "pct", "h", "plen", "count")} for t in summary["tiers"]],
         "mode": prefix_mode,
@@ -443,6 +444,9 @@ def compute_mix_sig(summary, prefix_mode, dp, prefix_num, seed, data_num, repeat
         "tokenizer": tokenizer_fingerprint(model_path),
         "generator": GENERATOR_VERSION,
     }
+    if ordinary_warmup:
+        # 仅普通预热（全档 h=0）纳入 sig；共享前缀路径 payload 保持逐字节不变
+        payload["warmup_mode"] = "ordinary"
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
@@ -470,10 +474,13 @@ def do_generate_only(length_mix, dataset_out, input_len, data_num, dp, prefix_nu
     out_dir = os.path.abspath(os.path.expanduser(dataset_out))
     os.makedirs(out_dir, exist_ok=True)
     summary = mix_plan_summary(length_mix, data_num, repeat_rate, seed)
-    sig = compute_mix_sig(summary, prefix_mode, dp, prefix_num, seed, data_num, repeat_rate, MODEL_PATH)
+    ordinary_warmup = float(summary["h_eff"]) <= 0
+    sig = compute_mix_sig(summary, prefix_mode, dp, prefix_num, seed, data_num, repeat_rate, MODEL_PATH,
+                          ordinary_warmup=ordinary_warmup)
     manifest_path = os.path.join(out_dir, "manifest.json")
     full_path = os.path.join(out_dir, FIXED_DATASET_NAME)
     prefix_path = os.path.join(out_dir, FIXED_PREFIX_NAME)
+    warmup_path = os.path.join(out_dir, MIX_WARMUP_NAME)
 
     old = None
     if os.path.isfile(manifest_path):
@@ -484,11 +491,19 @@ def do_generate_only(length_mix, dataset_out, input_len, data_num, dp, prefix_nu
             logging.warning("[mix] manifest 损坏，按缺失处理（将重生成）")
             old = None
     has_prefix_expected = any(t["plen"] > 0 for t in summary["tiers"])
-    if (old and old.get("sig") == sig and os.path.isfile(full_path)
-            and (os.path.isfile(prefix_path) == bool(old.get("prefix")))):
+    reuse_ok = False
+    if old and old.get("sig") == sig and os.path.isfile(full_path):
+        if ordinary_warmup:
+            reuse_ok = (os.path.isfile(warmup_path)
+                        and str(old.get("warmup_mode") or "") == "ordinary")
+        else:
+            reuse_ok = (os.path.isfile(prefix_path) == bool(old.get("prefix")))
+    if reuse_ok:
         logging.info("[mix] sig 命中，复用已有数据集（不重生成、不清语料池）")
         print("dataset=%s" % full_path)
         print("prefix=%s" % (prefix_path if old.get("prefix") else "none"))
+        if ordinary_warmup:
+            print("warmup=%s" % warmup_path)
         print("h_eff=%.6f" % float(old.get("h_eff") or 0.0))
         return 0
 
@@ -513,9 +528,21 @@ def do_generate_only(length_mix, dataset_out, input_len, data_num, dp, prefix_nu
         return 1
     os.replace(tmp_full, full_path)
     final_prefix = ""
-    if gen_prefix:
+    final_warmup = ""
+    if ordinary_warmup:
+        tmp_warmup = os.path.join(tmp_dir, MIX_WARMUP_NAME)
+        if not os.path.isfile(tmp_warmup):
+            logging.error("[mix] 普通预热产物缺失: %s", tmp_warmup)
+            return 1
+        os.replace(tmp_warmup, warmup_path)
+        final_warmup = warmup_path
+        if os.path.isfile(prefix_path):
+            os.remove(prefix_path)  # 模式切换：清掉上次残留共享前缀
+    elif gen_prefix:
         os.replace(os.path.join(tmp_dir, FIXED_PREFIX_NAME), prefix_path)
         final_prefix = prefix_path
+        if os.path.isfile(warmup_path):
+            os.remove(warmup_path)  # 模式切换：清掉上次残留普通预热
     elif os.path.isfile(prefix_path):
         os.remove(prefix_path)  # 退化：清掉上次残留前缀，避免误用
     if not has_prefix_expected and final_prefix:
@@ -528,6 +555,9 @@ def do_generate_only(length_mix, dataset_out, input_len, data_num, dp, prefix_nu
         "h_eff": round(float(summary["h_eff"]), 6), "prefix": final_prefix,
         "generator_version": GENERATOR_VERSION,
     }
+    if ordinary_warmup:
+        manifest["warmup_mode"] = "ordinary"
+        manifest["warmup"] = final_warmup
     tmp_manifest = manifest_path + ".tmp"
     with open(tmp_manifest, "w", encoding="utf-8") as stream:
         json.dump(manifest, stream, ensure_ascii=False, indent=2)
@@ -536,8 +566,26 @@ def do_generate_only(length_mix, dataset_out, input_len, data_num, dp, prefix_nu
 
     print("dataset=%s" % full_path)
     print("prefix=%s" % (final_prefix or "none"))
+    if ordinary_warmup:
+        print("warmup=%s" % final_warmup)
     print("h_eff=%.6f" % float(summary["h_eff"]))
     return 0
+
+
+def _mix_manifest_meta(dataset_path):
+    """读固定路径多档生成件的 manifest（非生成件/缺失/损坏返回 None）。"""
+    dataset_dir = os.path.dirname(os.path.abspath(dataset_path))
+    if (os.path.basename(dataset_path) != FIXED_DATASET_NAME
+            or os.path.basename(dataset_dir) != "mix"):
+        return None
+    manifest_path = os.path.join(dataset_dir, "manifest.json")
+    if not os.path.isfile(manifest_path):
+        return None
+    try:
+        with open(manifest_path, encoding="utf-8") as stream:
+            return json.load(stream)
+    except (OSError, ValueError):
+        return None
 
 
 def check_mix_manifest(dataset_path, dp, prefix_num, data_num, seed):
@@ -579,18 +627,19 @@ def check_mix_manifest(dataset_path, dp, prefix_num, data_num, seed):
         sys.exit(1)
 
 
-def check_prefix_rows(prefix_path, dp, prefix_num):
-    """运行期守卫：前缀文件 0 行必须 fail-loud；行数不整除 dp×P 仅告警。"""
+def check_prefix_rows(prefix_path, dp, prefix_num, ordinary=False):
+    """运行期守卫：前缀/预热文件 0 行必须 fail-loud；共享前缀模式行数不整除 dp×P 仅告警。"""
     try:
         with open(prefix_path, encoding="utf-8", errors="replace") as _fh:
             rows = sum(1 for line in _fh if line.strip())
     except OSError as exc:
-        logging.error("[mix] 前缀文件不可读: %s (%s)", prefix_path, exc)
+        logging.error("[mix] 前缀/预热文件不可读: %s (%s)", prefix_path, exc)
         sys.exit(1)
     if rows == 0:
-        logging.error("[mix] 前缀文件 0 行——全档 h=0 属退化路径，应不传 --dataset_prefix 且 "
-                      "prefix_test=0（文件: %s）", prefix_path)
+        logging.error("[mix] 前缀/预热文件 0 行（文件: %s）", prefix_path)
         sys.exit(1)
+    if ordinary:
+        return
     unit = max(1, int(dp) * int(prefix_num))
     if rows % unit != 0:
         logging.warning("[mix] 前缀行数 %d 不是 dp×P=%d 的整数倍——部分引擎可能未被预热，"
@@ -688,12 +737,13 @@ if __name__ == '__main__':
         raise ValueError("length_max 必须 >= 1")
 
     # 多档位参数校验（形态互斥 + 规格），仅 --length_mix 时生效
+    mix_summary = None
     if length_mix:
         try:
             validate_mix_args(length_mix, length_mean, length_std, length_min, length_max,
                               repeat_rate, dataset_path_input, dataset_prefix_input,
                               test_accuracy, prefix_mode)
-            mix_plan_summary(length_mix, data_num, repeat_rate, seed)
+            mix_summary = mix_plan_summary(length_mix, data_num, repeat_rate, seed)
         except ValueError as exc:
             logging.error("[mix] %s", exc)
             sys.exit(1)
@@ -763,16 +813,35 @@ if __name__ == '__main__':
         logging.info(f"external dataset: {src_file_data}")
         logging.info(f"external prefix dataset: {src_file_prefix or 'none'}")
 
-    # ── 多档运行期守卫：manifest 与 argv 一致 / 前缀文件行数 ──
+    # ── 普通预热（hit=0）判定：length_mix 用 summary h_eff；多档固定路径读 manifest；
+    #    单档/外部数据集按 repeat_rate==0（无共享前缀）。共享前缀路径不进入该分支。
+    manifest_meta = _mix_manifest_meta(src_file_data) if dataset_path_input != "none" else None
+    ordinary_warmup = False
+    if length_mix and mix_summary is not None:
+        ordinary_warmup = float(mix_summary["h_eff"]) <= 0
+    elif manifest_meta is not None:
+        if str(manifest_meta.get("warmup_mode") or "") == "ordinary":
+            ordinary_warmup = True
+        elif manifest_meta.get("h_eff") is not None:
+            try:
+                ordinary_warmup = float(manifest_meta.get("h_eff")) <= 0
+            except (TypeError, ValueError):
+                ordinary_warmup = False
+        else:
+            ordinary_warmup = (dataset_type == "prefix_cache" and repeat_rate <= 0)
+    elif dataset_type == "prefix_cache" and repeat_rate <= 0:
+        ordinary_warmup = True
+
+    # ── 多档运行期守卫：manifest 与 argv 一致 / 前缀/预热文件行数 ──
     if dataset_path_input != "none":
         check_mix_manifest(src_file_data, dp, prefix_num, data_num, seed)
         if src_file_prefix:
-            check_prefix_rows(src_file_prefix, dp, prefix_num)
+            check_prefix_rows(src_file_prefix, dp, prefix_num, ordinary=ordinary_warmup)
 
     # A 模式（工具自生成）：生成后无前缀却要求预热 → 明确报错（避免 symlink("") 崩）
     if dataset_type == "prefix_cache" and prefix_test and not src_file_prefix:
-        logging.error("--prefix_test 但无前缀数据集（全档 h=0 退化）——"
-                      "请去掉 --prefix_test，或给至少一个档位非零 :h")
+        logging.error("--prefix_test 但无预热数据集（全档 h=0 应生成普通预热文件）——"
+                      "请检查工具生成逻辑，或给至少一个档位非零 :h")
         sys.exit(1)
 
     dst_dir = os.path.join(WORK_PATH, "ais_bench/datasets/gsm8k")
@@ -807,6 +876,10 @@ if __name__ == '__main__':
             logging.info(f"[开始] 前缀数据集测试")
             # 前缀测试: request rate 固定为 0
             warmup_concurrency = prefix_num if dp == 1 else dp
+            if ordinary_warmup:
+                logging.info(
+                    f"[普通预热] rows={int(dp)} concurrency={warmup_concurrency}"
+                    "（沿用 --dp 语义；无共享前缀，不制造命中）")
             warmup_output = str(warmup_output_len) if warmup_output_len > 0 else str(output_len)
             modify_aisbench_api(str(warmup_concurrency), warmup_output, request_rate_param="0")
             dst_file = generate_test_dataset(src_file_prefix, dst_dir)

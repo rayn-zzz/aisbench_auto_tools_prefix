@@ -195,12 +195,49 @@ class TestGeneratePerTier(_MixBase):
 
     def test_all_zero_h_degrades(self):
         spec = "8192:50:0,32768:50:0"
-        prefix_path, dataset_path = self._gen(spec, number=10, dp=2)
-        self.assertEqual(prefix_path, "")
+        warmup_path, dataset_path = self._gen(spec, number=10, dp=2)
+        self.assertTrue(warmup_path.endswith(".jsonl"))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "prefix.jsonl")))
+        with open(warmup_path, encoding="utf-8") as stream:
+            warms = [json.loads(line)["question"] for line in stream]
+        self.assertEqual(len(warms), 2, "普通预热行数=dp")
+        self.assertEqual(len(set(warms)), len(warms), "普通预热行彼此不重复")
+        self.assertTrue(all(len(w) in (8192, 32768) for w in warms))
+        self.assertEqual({len(w) for w in warms}, {8192, 32768},
+                         "普通预热需覆盖所有档位（含最长档）")
         with open(dataset_path, encoding="utf-8") as stream:
             rows = [json.loads(line)["question"] for line in stream]
+        self.assertEqual(len(rows), 10)
         self.assertTrue(all(len(r) in (8192, 32768) for r in rows))
+        # 预热行首 3 token 应与正式数据行首不同（无公共前缀）
+        self.assertTrue(all(w[:3] not in {r[:3] for r in rows} for w in warms))
+
+    def test_all_zero_h_dp_smaller_than_tiers(self):
+        """边界：普通预热行数=dp；dp<档位数时按长度降序只暖最长 dp 档。"""
+        warmup_path, _ = gd.create_multi_prefix_dataset(
+            "fake-tokenizer", 4096, 6, self.tmp, 1, 2, 0.0, 7, 1,
+            length_mix="8192:30:0,16384:30:0,32768:40:0", prefix_mode="per_tier",
+            fixed_names=True)
+        with open(warmup_path, encoding="utf-8") as stream:
+            warms = [json.loads(line)["question"] for line in stream]
+        self.assertEqual(len(warms), 2)
+        self.assertEqual({len(w) for w in warms}, {16384, 32768})
+
+    def test_single_tier_repeat_rate_zero_ordinary_warmup(self):
+        warmup_path, dataset_path = gd.create_multi_prefix_dataset(
+            "fake-tokenizer", 64, 5, self.tmp, 1, 3, 0.0, 7, 1)
+        self.assertTrue(os.path.basename(warmup_path).startswith("warmup-"))
+        with open(warmup_path, encoding="utf-8") as stream:
+            warms = [json.loads(line)["question"] for line in stream]
+        with open(dataset_path, encoding="utf-8") as stream:
+            rows = [json.loads(line)["question"] for line in stream]
+        self.assertEqual(len(warms), 3, "普通预热默认 auto=dp")
+        self.assertEqual(len(rows), 5)
+        self.assertTrue(all(len(w) == 64 for w in warms))
+        self.assertTrue(all(len(r) == 64 for r in rows))
+        self.assertEqual(len(set(warms)), len(warms))
+        self.assertTrue(all(w[:3] not in {r[:3] for r in rows} for w in warms))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "prefix.jsonl")))
 
     def test_fixed_names(self):
         spec = "8192:100:0.5"
@@ -285,10 +322,38 @@ class TestGenerateOnly(unittest.TestCase):
         rc, out = self._run("8192:50:0,16384:50:0")
         self.assertEqual(rc, 0)
         self.assertIn("prefix=none", out)
+        self.assertIn("warmup=", out)
         with open(os.path.join(self.tmp, "manifest.json"), encoding="utf-8") as stream:
             data = json.load(stream)
         self.assertEqual(data["prefix"], "")
+        self.assertEqual(data["warmup_mode"], "ordinary")
+        self.assertNotIn("warmup_num", data)
+        self.assertTrue(data["warmup"].endswith("warmup.jsonl"))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "prefix.jsonl")))
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "warmup.jsonl")))
+        with open(os.path.join(self.tmp, "warmup.jsonl"), encoding="utf-8") as stream:
+            self.assertEqual(sum(1 for _ in stream if _.strip()), 4, "普通预热行数=dp")
+
+    def test_all_zero_h_sig_reuse(self):
+        rc, _ = self._run("8192:50:0,16384:50:0")
+        self.assertEqual(rc, 0)
+        warm = os.path.join(self.tmp, "warmup.jsonl")
+        mtime = os.stat(warm).st_mtime_ns
+        rc2, out2 = self._run("8192:50:0,16384:50:0")
+        self.assertEqual(rc2, 0)
+        self.assertIn("warmup=", out2)
+        self.assertEqual(os.stat(warm).st_mtime_ns, mtime, "sig 命中复用已有 warmup 文件")
+
+    def test_shared_prefix_manifest_unchanged(self):
+        spec = "8192:50:0.5,16384:50:0.25"
+        rc, out = self._run(spec)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("warmup=", out)
+        with open(os.path.join(self.tmp, "manifest.json"), encoding="utf-8") as stream:
+            data = json.load(stream)
+        self.assertNotIn("warmup_mode", data)
+        self.assertNotIn("warmup_num", data)
+        self.assertTrue(data["prefix"].endswith("prefix.jsonl"))
 
 
 if __name__ == "__main__":

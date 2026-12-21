@@ -94,8 +94,8 @@ POD_INFO = []
 | --length_max | int|输入长度最大值|
 | --length_mix | str | 多档位离散配比 `"L1:pct1[:h1],L2:pct2[:h2],..."`：L=目标 token 长度（`k` 后缀=×1024）、pct=请求占比（和≈100）、h=该档命中率（`[0,1)`，缺省回落 `--repeat_rate`）。与 `--length_mean/--length_std/--length_min/--length_max`/`--dataset`/`--test_accuracy`/`repeat_rate>=1` 互斥 |
 | --prefix_mode | str | `per_tier`（默认，每档独立前缀池）/ `shared`（单池+逐行截断）；仅 `--length_mix` 时生效；**同时影响 `--prefix_num` 语义**：per_tier=每档种类数，shared=全局种类数 |
-| --generate-only | bool | 只生成数据集并打印 `dataset=/prefix=/h_eff=` 后退出（不预热/不压测）；配合 `--dataset-out`，按内容签名幂等（未变化则秒级跳过） |
-| --dataset-out | str | `--generate-only` 的输出目录（固定名 `full.jsonl`/`prefix.jsonl`，附 `manifest.json`） |
+| --generate-only | bool | 只生成数据集并打印 `dataset=/prefix=/h_eff=`（普通预热另打印 `warmup=`）后退出（不预热/不压测）；配合 `--dataset-out`，按内容签名幂等（未变化则秒级跳过） |
+| --dataset-out | str | `--generate-only` 的输出目录（固定名 `full.jsonl`/`prefix.jsonl`，普通预热为 `full.jsonl`/`warmup.jsonl`，附 `manifest.json`） |
 | --reset_corpus | bool | 压测前清理数据集已使用记录（picked_ids.txt），默认 false |
 
 ### ※ 数据集生成逻辑
