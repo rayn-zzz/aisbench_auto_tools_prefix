@@ -1,8 +1,11 @@
 import os, errno
 import sys
 import argparse
+import hashlib
+import json
 import re
 import logging
+import shutil
 import subprocess
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -15,7 +18,8 @@ logging.getLogger().setLevel(logging.INFO)
 
 def parse_arguments():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--input_len', type=int, default=3500, help="input token length")
+    parser.add_argument('--input_len', type=int, default=None,
+                        help="input token length (optional when --length_mix is given; defaults to max(L_i))")
     parser.add_argument("--output_len", type=str, default="1500", help="output token length")
     parser.add_argument("--data_num", type=int, default=8192, help="dataset number")
     parser.add_argument("--concurrency", type=str, default="2048", help="max concurrency")
@@ -42,6 +46,16 @@ def parse_arguments():
                         help="clear the corpus usage record (picked_ids.txt) before generating")
     parser.add_argument("--reverse_dataset", action='store_true', default=False,
                         help="generate a reversed-order dataset copy (block = prefix_num)")
+    parser.add_argument("--length_mix", type=str, default="",
+                        help='discrete length tiers "L1:pct1[:h1],L2:pct2[:h2],..." '
+                             '(L in tokens, k suffix = *1024; h optional, defaults to --repeat_rate)')
+    parser.add_argument("--prefix_mode", type=str, default="per_tier", choices=["per_tier", "shared"],
+                        help="per_tier: one independent prefix pool per tier (default); "
+                             "shared: single pool + per-row truncation")
+    parser.add_argument("--generate-only", action='store_true', default=False,
+                        help="generate dataset (sig-idempotent) then print dataset=/prefix=/h_eff= and exit")
+    parser.add_argument("--dataset-out", type=str, default="none",
+                        help="output dir for --generate-only (fixed names full.jsonl/prefix.jsonl)")
     return parser.parse_args()
 
 def symlink_force(target, link_name):
@@ -56,22 +70,37 @@ def symlink_force(target, link_name):
             raise e
 
 def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_path, prefix_num, repeat_rate, seed,
-                         length_mean=None, length_std=None, length_min=None, length_max=None):
+                         length_mean=None, length_std=None, length_min=None, length_max=None,
+                         length_mix=None, prefix_mode="per_tier", fixed_names=False, dp=None):
     if not os.path.exists(dataset_path):
         logging.warning(f"dataset work path {dataset_path} not exist. creating it automatically.")
         os.makedirs(dataset_path, exist_ok=True)
         logging.info(f"dataset work path {dataset_path} created.")
 
+    # `dp` 原先来自脚本 __main__ 的模块级全局；被函数调用（--generate-only/preflight）时
+    # 需显式传入，否则 NameError。
+    dp_eff = int(dp) if dp is not None else int(globals().get("dp", 1))
+    _mix_kw = dict(length_mix=length_mix, prefix_mode=prefix_mode, fixed_names=fixed_names)
     base_name = os.path.basename(os.path.normpath(model_path))
     if dataset_type == "prefix_cache":
-        prefix_jsonl_path, dataset_jsonl_path = create_multi_prefix_dataset(model_path,input_len,data_num,dataset_path,1,dp,repeat_rate,seed,prefix_num,
-                                                                             length_mean, length_std, length_min, length_max)
+        prefix_jsonl_path, dataset_jsonl_path = create_multi_prefix_dataset(model_path,input_len,data_num,dataset_path,1,dp_eff,repeat_rate,seed,prefix_num,
+                                                                             length_mean, length_std, length_min, length_max,
+                                                                             **_mix_kw)
         logging.info("[完成] 数据集已生成：")
-        logging.info(f"  - 公共前缀：{prefix_jsonl_path}  (行数={dp*prefix_num})")
+        if length_mix:
+            _rows = 0
+            if prefix_jsonl_path:
+                with open(prefix_jsonl_path, encoding="utf-8", errors="replace") as _fh:
+                    _rows = sum(1 for _line in _fh if _line.strip())
+        else:
+            _rows = dp_eff * prefix_num
+        logging.info(f"  - 公共前缀：{prefix_jsonl_path or '(无：全档 h=0 退化)'}  (行数={_rows})")
         logging.info(f"  - 数据集：  {dataset_jsonl_path} (行数={data_num})")
         logging.info("[信息] 配置：")
         logging.info(f"  tokens(单条长度)={input_len}, prefix_ratio(前缀重复率)={repeat_rate}")
-        if length_mean is not None and length_std is not None:
+        if length_mix:
+            logging.info(f"  length_mix={length_mix}, prefix_mode={prefix_mode}")
+        elif length_mean is not None and length_std is not None:
             logging.info(f"  length_dist=gaussian(mean={length_mean}, std={length_std}, min={length_min}, max={length_max})")
         elif length_min is not None and length_max is not None:
             logging.info(f"  length_dist=uniform_int([{length_min}, {length_max}])")
@@ -82,22 +111,38 @@ def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_
         logging.info(f"dataset_name: {dataset_name}")
         dataset_jsonl_path = os.path.join(dataset_path, dataset_name)
         prefix_jsonl_path = ""
-        # 判断数据集是否存在
-        if not os.path.exists(dataset_jsonl_path):
+        # 判断数据集是否存在（length_mix 时不复用旧文件：档位/命中率可能已变）
+        if not length_mix and os.path.exists(dataset_jsonl_path):
+            logging.info(f"Dataset {dataset_name} exist.")
+        else:
             logging.warning(f"Dataset {dataset_name} is not exist. Start create dataset")
             # create_data(input_len, data_num, model_path, dataset_path)
-            prefix_jsonl_path, dataset_jsonl_path = create_multi_prefix_dataset(model_path,input_len,data_num,dataset_path,0,dp,0,seed,prefix_num,
-                                                                                 length_mean, length_std, length_min, length_max)
+            prefix_jsonl_path, dataset_jsonl_path = create_multi_prefix_dataset(model_path,input_len,data_num,dataset_path,0,dp_eff,0,seed,prefix_num,
+                                                                                 length_mean, length_std, length_min, length_max,
+                                                                                 **_mix_kw)
             logging.info(f"Dataset {dataset_name} created.")
-        else:
-            logging.info(f"Dataset {dataset_name} exist.")
     return prefix_jsonl_path, dataset_jsonl_path
 
+def _run_ais_bench(cmd):
+    """执行 ais_bench：bash + pipefail（命令含 `| tee`，必须让 rc 反映 ais_bench 本身）。"""
+    # 无 /bin/bash 时回退 None（= shell 默认 /bin/sh）。注意不能传 True——subprocess 的
+    # executable 只接受路径字符串，传 True 会 TypeError。此时 pipefail 不生效（降级为
+    # 旧语义：rc 取 tee），属目标 Linux 之外的边缘场景。
+    bash = "/bin/bash" if os.path.exists("/bin/bash") else None
+    subprocess.run(cmd, shell=True, check=True, executable=bash)
+
 def generate_aisbench_command(DEFAULT_PERFORMANCE_TEST):
-    if test_accuracy:
+    if globals().get("test_accuracy", False):
         ais_bench_cmd = f"ais_bench --models vllm_api_chat_temp --datasets gsm8k_gen_0_shot_cot_str_perf --work-dir {OUTPUT_DIR} --dump-eval-details"
     else:
-        ais_bench_cmd = f"ais_bench --models vllm_api_chat_temp --datasets gsm8k_gen_0_shot_cot_str_perf --mode perf --summarizer {DEFAULT_PERFORMANCE_TEST} --work-dir {OUTPUT_DIR} --debug --num-warmups 0 2>&1 | tee -a aisbench.log | tee -a aisbench_all.log"
+        # set -o pipefail：否则管道取 tee 的 rc，ais_bench 失败被吞 → 仍写默认值（input_len=99999）垃圾 CSV。
+        # 仅当 /bin/bash 存在才加：dash/sh 不支持 pipefail（会报错使整条命令失败），
+        # 无 bash 时保持上游原命令（继承性优先）。
+        _pipefail = "set -o pipefail; " if os.path.exists("/bin/bash") else ""
+        ais_bench_cmd = (_pipefail +
+                         f"ais_bench --models vllm_api_chat_temp --datasets gsm8k_gen_0_shot_cot_str_perf "
+                         f"--mode perf --summarizer {DEFAULT_PERFORMANCE_TEST} --work-dir {OUTPUT_DIR} "
+                         f"--debug --num-warmups 0 2>&1 | tee -a aisbench.log | tee -a aisbench_all.log")
     return ais_bench_cmd
 
 def write_reversed_dataset(src_file, block):
@@ -334,9 +379,238 @@ def setup_logging():
     all_file_handler.setFormatter(formatter)
     logger.addHandler(all_file_handler)
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 多档位：--generate-only 幂等生成 / 运行期一致性守卫
+#
+# manifest.json（最后写＝完成标记）：{sig, dp, prefix_num, data_num, seed, tiers, mode,
+#   h_eff, prefix, generator_version}
+# sig = sha256(规范化 tiers + mode + dp + prefix_num + seed + data_num + repeat_rate
+#              + tokenizer 指纹 + 生成器版本) ⇒ "改档位/改 h/改 mode/换生成器"重生成，
+#              "没改"秒级跳过（且不清语料池）。
+# ─────────────────────────────────────────────────────────────────────────────
+
+FIXED_DATASET_NAME = "full.jsonl"
+FIXED_PREFIX_NAME = "prefix.jsonl"
+_TOKENIZER_HINT_FILES = ("tokenizer_config.json", "tokenizer.json", "vocab.json",
+                         "merges.txt", "special_tokens_map.json", "added_tokens.json")
+
+
+def _reset_corpus():
+    """清理语料池使用记录（只删 picked_ids.txt，不动已生成的数据集）。"""
+    if os.path.exists("./picked_ids.txt"):
+        os.remove("./picked_ids.txt")
+        logging.info("语料池使用记录已清理: ./picked_ids.txt")
+    else:
+        logging.info("语料池使用记录不存在，无需清理")
+
+
+def _sha256_of_file(path):
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as stream:
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def tokenizer_fingerprint(model_path):
+    """tokenizer 配置/词表文件的 size + 内容摘要（禁用 mtime，避免拷贝/挂载误重生成）。"""
+    parts = []
+    for name in _TOKENIZER_HINT_FILES:
+        path = os.path.join(model_path, name)
+        if os.path.isfile(path):
+            digest, size = _sha256_of_file(path)
+            parts.append("%s:%d:%s" % (name, size, digest))
+    return "|".join(parts) if parts else "path:%s" % model_path
+
+
+def compute_mix_sig(summary, prefix_mode, dp, prefix_num, seed, data_num, repeat_rate, model_path):
+    payload = {
+        "tiers": [{k: t[k] for k in ("L", "pct", "h", "plen", "count")} for t in summary["tiers"]],
+        "mode": prefix_mode,
+        "dp": int(dp),
+        "prefix_num": int(prefix_num),
+        "seed": int(seed),
+        "data_num": int(data_num),
+        "repeat_rate": round(float(repeat_rate), 6),
+        "tokenizer": tokenizer_fingerprint(model_path),
+        "generator": GENERATOR_VERSION,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def validate_mix_args(length_mix, length_mean, length_std, length_min, length_max,
+                      repeat_rate, dataset, dataset_prefix, test_accuracy, prefix_mode):
+    """length_mix 的形态互斥与参数合法性（生成前 fail-loud）。"""
+    if prefix_mode not in ("per_tier", "shared"):
+        raise ValueError("--prefix_mode 非法: %r（per_tier/shared）" % (prefix_mode,))
+    if repeat_rate >= 1:
+        raise ValueError("--length_mix 与 --repeat_rate>=1 互斥")
+    if any(v is not None for v in (length_mean, length_std, length_min, length_max)):
+        raise ValueError("--length_mix 与 --length_mean/--length_std/--length_min/--length_max 互斥")
+    if dataset not in ("", "none"):
+        raise ValueError("--length_mix 与 --dataset 互斥（运行期只读文件，不再生成）")
+    if dataset_prefix not in ("", "none"):
+        raise ValueError("--length_mix 与 --dataset_prefix 互斥")
+    if test_accuracy:
+        raise ValueError("--length_mix 与 --test_accuracy 互斥（构造语料无真实答案）")
+
+
+def do_generate_only(length_mix, dataset_out, input_len, data_num, dp, prefix_num, repeat_rate,
+                     seed, prefix_mode, reset):
+    """--generate-only：sig 命中则复用，否则原子生成；打印 dataset=/prefix=/h_eff= 后返回 0。"""
+    out_dir = os.path.abspath(os.path.expanduser(dataset_out))
+    os.makedirs(out_dir, exist_ok=True)
+    summary = mix_plan_summary(length_mix, data_num, repeat_rate, seed)
+    sig = compute_mix_sig(summary, prefix_mode, dp, prefix_num, seed, data_num, repeat_rate, MODEL_PATH)
+    manifest_path = os.path.join(out_dir, "manifest.json")
+    full_path = os.path.join(out_dir, FIXED_DATASET_NAME)
+    prefix_path = os.path.join(out_dir, FIXED_PREFIX_NAME)
+
+    old = None
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, encoding="utf-8") as stream:
+                old = json.load(stream)
+        except (OSError, ValueError):
+            logging.warning("[mix] manifest 损坏，按缺失处理（将重生成）")
+            old = None
+    has_prefix_expected = any(t["plen"] > 0 for t in summary["tiers"])
+    if (old and old.get("sig") == sig and os.path.isfile(full_path)
+            and (os.path.isfile(prefix_path) == bool(old.get("prefix")))):
+        logging.info("[mix] sig 命中，复用已有数据集（不重生成、不清语料池）")
+        print("dataset=%s" % full_path)
+        print("prefix=%s" % (prefix_path if old.get("prefix") else "none"))
+        print("h_eff=%.6f" % float(old.get("h_eff") or 0.0))
+        return 0
+
+    tmp_dir = os.path.join(out_dir, ".mix_tmp")
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    os.makedirs(tmp_dir, exist_ok=True)
+    if reset:
+        _reset_corpus()
+    try:
+        gen_prefix, gen_full = create_gsm8k_dataset(
+            "prefix_cache", input_len, data_num, MODEL_PATH, tmp_dir, prefix_num, repeat_rate, seed,
+            length_mix=length_mix, prefix_mode=prefix_mode, fixed_names=True, dp=dp)
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 生成失败必须响亮
+        logging.error("[mix] 数据集生成失败: %s", exc)
+        return 1
+
+    tmp_full = os.path.join(tmp_dir, FIXED_DATASET_NAME)
+    if not os.path.isfile(tmp_full):
+        logging.error("[mix] 生成产物缺失: %s", tmp_full)
+        return 1
+    os.replace(tmp_full, full_path)
+    final_prefix = ""
+    if gen_prefix:
+        os.replace(os.path.join(tmp_dir, FIXED_PREFIX_NAME), prefix_path)
+        final_prefix = prefix_path
+    elif os.path.isfile(prefix_path):
+        os.remove(prefix_path)  # 退化：清掉上次残留前缀，避免误用
+    if not has_prefix_expected and final_prefix:
+        logging.error("[mix] 内部不一致：全档 h=0 却产出了前缀文件")
+        return 1
+
+    manifest = {
+        "sig": sig, "dp": int(dp), "prefix_num": int(prefix_num), "data_num": int(data_num),
+        "seed": int(seed), "tiers": summary["tiers"], "mode": prefix_mode,
+        "h_eff": round(float(summary["h_eff"]), 6), "prefix": final_prefix,
+        "generator_version": GENERATOR_VERSION,
+    }
+    tmp_manifest = manifest_path + ".tmp"
+    with open(tmp_manifest, "w", encoding="utf-8") as stream:
+        json.dump(manifest, stream, ensure_ascii=False, indent=2)
+    os.replace(tmp_manifest, manifest_path)  # manifest 最后写＝完成标记
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    print("dataset=%s" % full_path)
+    print("prefix=%s" % (final_prefix or "none"))
+    print("h_eff=%.6f" % float(summary["h_eff"]))
+    return 0
+
+
+def check_mix_manifest(dataset_path, dp, prefix_num, data_num, seed):
+    """运行期轻量校验：本工具生成的数据集必须带 manifest，且 dp/P/data_num/seed 与 argv 一致。"""
+    dataset_dir = os.path.dirname(os.path.abspath(dataset_path))
+    # 生成件判定：固定名 + 固定父目录（datasets/mix），避免用户自建同名文件被误判
+    if (os.path.basename(dataset_path) != FIXED_DATASET_NAME
+            or os.path.basename(dataset_dir) != "mix"):
+        return  # 用法 C：用户自带数据集（不要求 manifest）
+    manifest_path = os.path.join(dataset_dir, "manifest.json")
+    if not os.path.isfile(manifest_path):
+        # [继承性] 用户自带数据集恰好同名同目录（datasets/mix/full.jsonl）不得因此中断；
+        # SKILL 链路由 launch 前置 mix_preflight 强制 manifest 存在并校验，这里只告警。
+        logging.warning("[mix] 固定路径数据集缺 manifest（%s）——无法校验 dp/prefix_num/data_num/seed；"
+                        "单档/外部用法可继续，SKILL 多档请由 launch 前置生成", manifest_path)
+        return
+    try:
+        with open(manifest_path, encoding="utf-8") as stream:
+            manifest = json.load(stream)
+    except (OSError, ValueError) as exc:
+        # 运行时无法重生成：损坏即无法校验一致性，静默跳过会拿错数据压测
+        logging.error("[mix] manifest 损坏（%s）: %s——请删除该目录后重跑 launch 重新生成",
+                      manifest_path, exc)
+        sys.exit(1)
+    bad = []
+    for key, value in (("dp", dp), ("prefix_num", prefix_num),
+                       ("data_num", data_num), ("seed", seed)):
+        recorded = manifest.get(key)
+        if recorded is None:
+            continue
+        try:
+            if int(recorded) != int(value):
+                bad.append("%s: manifest=%s argv=%s" % (key, recorded, value))
+        except (TypeError, ValueError):
+            bad.append("%s: manifest=%r argv=%s" % (key, recorded, value))
+    if bad:
+        logging.error("[mix] 数据集与本次参数不一致（%s）——请重跑 Phase 6 前置生成，"
+                      "或删除 %s 后由 launch 重新生成", "; ".join(bad), os.path.dirname(manifest_path))
+        sys.exit(1)
+
+
+def check_prefix_rows(prefix_path, dp, prefix_num):
+    """运行期守卫：前缀文件 0 行必须 fail-loud；行数不整除 dp×P 仅告警。"""
+    try:
+        with open(prefix_path, encoding="utf-8", errors="replace") as _fh:
+            rows = sum(1 for line in _fh if line.strip())
+    except OSError as exc:
+        logging.error("[mix] 前缀文件不可读: %s (%s)", prefix_path, exc)
+        sys.exit(1)
+    if rows == 0:
+        logging.error("[mix] 前缀文件 0 行——全档 h=0 属退化路径，应不传 --dataset_prefix 且 "
+                      "prefix_test=0（文件: %s）", prefix_path)
+        sys.exit(1)
+    unit = max(1, int(dp) * int(prefix_num))
+    if rows % unit != 0:
+        logging.warning("[mix] 前缀行数 %d 不是 dp×P=%d 的整数倍——部分引擎可能未被预热，"
+                        "实测命中率可能偏低", rows, unit)
+
+
 if __name__ == '__main__':
     args = parse_arguments()
+    length_mix = (args.length_mix or "").strip()
+    generate_only = args.generate_only
+    dataset_out = args.dataset_out
+    prefix_mode = args.prefix_mode
     input_len = args.input_len
+    if input_len is None:
+        if length_mix:
+            try:
+                input_len = max(item["L"] for item in parse_length_mix(length_mix))
+            except ValueError as exc:
+                logging.error("[mix] %s", exc)
+                sys.exit(1)
+        else:
+            input_len = 3500
     output_len = args.output_len
     data_num = args.data_num
     concurrency = args.concurrency
@@ -377,13 +651,24 @@ if __name__ == '__main__':
     logging.info("aisbench.log has been cleared for this run.")
     logging.info("aisbench_all.log separator added for this run.")
 
+    # ── --generate-only：sig 幂等生成后打印路径并退出（不预热/不压测，不要求 WORK_PATH）──
+    if generate_only:
+        if dataset_out in ("", "none"):
+            logging.error("--generate-only 需要 --dataset-out <dir>")
+            sys.exit(1)
+        try:
+            validate_mix_args(length_mix, length_mean, length_std, length_min, length_max,
+                              repeat_rate, dataset_path_input, dataset_prefix_input,
+                              test_accuracy, prefix_mode)
+            sys.exit(do_generate_only(length_mix, dataset_out, input_len, data_num, dp, prefix_num,
+                                      repeat_rate, seed, prefix_mode, reset_corpus))
+        except ValueError as exc:
+            logging.error("[mix] %s", exc)
+            sys.exit(1)
+
     # 清理语料池使用记录（只删 picked_ids.txt，不动已生成的数据集）
     if reset_corpus:
-        if os.path.exists("./picked_ids.txt"):
-            os.remove("./picked_ids.txt")
-            logging.info("语料池使用记录已清理: ./picked_ids.txt")
-        else:
-            logging.info("语料池使用记录不存在，无需清理")
+        _reset_corpus()
 
     # 变长参数校验
     if (length_mean is None) ^ (length_std is None):
@@ -398,6 +683,21 @@ if __name__ == '__main__':
         raise ValueError("length_min 必须 >= 1")
     if length_max is not None and length_max < 1:
         raise ValueError("length_max 必须 >= 1")
+
+    # 多档位参数校验（形态互斥 + 规格），仅 --length_mix 时生效
+    if length_mix:
+        try:
+            validate_mix_args(length_mix, length_mean, length_std, length_min, length_max,
+                              repeat_rate, dataset_path_input, dataset_prefix_input,
+                              test_accuracy, prefix_mode)
+            mix_plan_summary(length_mix, data_num, repeat_rate, seed)
+        except ValueError as exc:
+            logging.error("[mix] %s", exc)
+            sys.exit(1)
+        logging.info(f"length_mix: {length_mix}")
+        logging.info(f"prefix_mode: {prefix_mode}")
+    elif prefix_mode != "per_tier":
+        logging.warning("--prefix_mode 仅在 --length_mix 下生效（已忽略）")
 
     logging.info(f"input token length: {input_len}")
     logging.info(f"output token length: {output_len}")
@@ -437,7 +737,8 @@ if __name__ == '__main__':
 
     if dataset_path_input == "none":
         src_file_prefix,src_file_data = create_gsm8k_dataset(dataset_type, input_len, data_num, MODEL_PATH, DATASET_PATH, prefix_num, repeat_rate, seed,
-                                                              length_mean, length_std, length_min, length_max)
+                                                              length_mean, length_std, length_min, length_max,
+                                                              length_mix=length_mix, prefix_mode=prefix_mode)
     else:
         # 指定数据集路径逻辑
         if not os.path.exists(dataset_path_input):
@@ -458,6 +759,18 @@ if __name__ == '__main__':
             sys.exit(1)
         logging.info(f"external dataset: {src_file_data}")
         logging.info(f"external prefix dataset: {src_file_prefix or 'none'}")
+
+    # ── 多档运行期守卫：manifest 与 argv 一致 / 前缀文件行数 ──
+    if dataset_path_input != "none":
+        check_mix_manifest(src_file_data, dp, prefix_num, data_num, seed)
+        if src_file_prefix:
+            check_prefix_rows(src_file_prefix, dp, prefix_num)
+
+    # A 模式（工具自生成）：生成后无前缀却要求预热 → 明确报错（避免 symlink("") 崩）
+    if dataset_type == "prefix_cache" and prefix_test and not src_file_prefix:
+        logging.error("--prefix_test 但无前缀数据集（全档 h=0 退化）——"
+                      "请去掉 --prefix_test，或给至少一个档位非零 :h")
+        sys.exit(1)
 
     dst_dir = os.path.join(WORK_PATH, "ais_bench/datasets/gsm8k")
 
@@ -497,7 +810,7 @@ if __name__ == '__main__':
             # 命中率计算
             query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
 
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            _run_ais_bench(ais_bench_cmd)
             logging.info(f"[完成] 前缀数据集测试完成，结果保存在aisbench_result.csv")
 
             query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
@@ -515,7 +828,7 @@ if __name__ == '__main__':
                                              reverse_dataset=reverse_dataset,
                                              block_size=reverse_block)
             # 执行测试命令
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            _run_ais_bench(ais_bench_cmd)
             logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
             
             query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
@@ -528,7 +841,7 @@ if __name__ == '__main__':
             dst_file = generate_test_dataset(src_file_data, dst_dir,
                                              reverse_dataset=reverse_dataset,
                                              block_size=reverse_block)
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            _run_ais_bench(ais_bench_cmd)
             logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
     else:
@@ -540,9 +853,9 @@ if __name__ == '__main__':
         if test_times > 1:
             for test_time in range(test_times):
                 logging.info(f"Execution rounds: {test_time + 1}")
-                subprocess.run(ais_bench_cmd, shell=True, check=True)
+                _run_ais_bench(ais_bench_cmd)
         else:
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            _run_ais_bench(ais_bench_cmd)
         logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
     
