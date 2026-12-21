@@ -22,6 +22,8 @@ def parse_arguments():
     parser.add_argument("--request_rate", type=str, default="0", help="request rate")
     parser.add_argument("--test_type", type=str, default="stream", help="text or stream")
     parser.add_argument("--dataset", type=str, default="none", help="dataset path")
+    parser.add_argument("--dataset_prefix", type=str, default="none",
+                        help="prefix-only dataset path for warmup when --dataset is used")
     parser.add_argument("--repeat", type=int, default=1, help="number of test repeat times")
     parser.add_argument("--enable_think", action='store_true', default=False, help="enable thinking for ds v3.1")
     parser.add_argument("--test_accuracy", action='store_true', default=False, help="test accuracy")
@@ -341,6 +343,7 @@ if __name__ == '__main__':
     request_rate = args.request_rate
     test_type = args.test_type
     dataset_path_input = args.dataset
+    dataset_prefix_input = args.dataset_prefix
     test_times = args.repeat
     enable_think = args.enable_think
     test_accuracy = args.test_accuracy
@@ -428,6 +431,10 @@ if __name__ == '__main__':
         api_test_type = "VLLMCustomAPIChatStream"
         api_test_abbr = "vllm-api-stream-chat"
 
+    if dataset_prefix_input != "none" and dataset_path_input == "none":
+        logging.error("--dataset_prefix requires --dataset (full dataset path).")
+        sys.exit(1)
+
     if dataset_path_input == "none":
         src_file_prefix,src_file_data = create_gsm8k_dataset(dataset_type, input_len, data_num, MODEL_PATH, DATASET_PATH, prefix_num, repeat_rate, seed,
                                                               length_mean, length_std, length_min, length_max)
@@ -437,7 +444,20 @@ if __name__ == '__main__':
             logging.error(f"Dataset {dataset_path_input} is not exist.")
             sys.exit(1)
         src_file_data = dataset_path_input
-        src_file_prefix = ""
+        if dataset_prefix_input != "none":
+            if not os.path.isfile(dataset_prefix_input):
+                logging.error(f"Dataset prefix {dataset_prefix_input} is not an existing file.")
+                sys.exit(1)
+            src_file_prefix = dataset_prefix_input
+        else:
+            src_file_prefix = ""
+        if dataset_type == "prefix_cache" and prefix_test and not src_file_prefix:
+            logging.error(
+                "--prefix_test requires a prefix dataset; pass --dataset_prefix "
+                "or omit --dataset (tool-generated gsm8k provides one).")
+            sys.exit(1)
+        logging.info(f"external dataset: {src_file_data}")
+        logging.info(f"external prefix dataset: {src_file_prefix or 'none'}")
 
     dst_dir = os.path.join(WORK_PATH, "ais_bench/datasets/gsm8k")
 
