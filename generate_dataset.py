@@ -1,6 +1,8 @@
 import logging
 from transformers import AutoTokenizer
 from data_picker import *
+import json
+import math
 import os
 import random
 import torch
@@ -217,9 +219,49 @@ def _truncate_or_pad_text(tokenizer, text, target_len):
     return tokenizer.decode(tokens, skip_special_tokens=True)
 
 
+MIX_WARMUP_NAME = "warmup.jsonl"
+_ORDINARY_WARMUP_SEED_OFFSET = 1000003
+
+
+def _ordinary_warmup_seed(seed):
+    """普通预热专用 seed 命名空间：与正式数据（seed+idx）错开，降低开头 token 重合概率（随机生成，非绝对保证）。"""
+    try:
+        return int(seed) + _ORDINARY_WARMUP_SEED_OFFSET
+    except (TypeError, ValueError):
+        return _ORDINARY_WARMUP_SEED_OFFSET
+
+
+def _build_ordinary_warmup_rows(tokenizer_path, tokenizer, lengths, warmup_rows, seed, suffix_pool):
+    """生成普通预热行：每行 3 个唯一随机 token 开头（与正式数据/彼此不同），后缀复用已生成语料。
+
+    命中=0 场景专用：开头 3 个随机 token 与正式数据/彼此错开（概率上无公共前缀，非绝对保证），
+    不产生设计上的 prefix cache 命中；长度按传入 lengths 循环，覆盖正式数据的各档长度。
+    """
+    rows_n = int(warmup_rows)
+    if rows_n <= 0:
+        raise ValueError("普通预热条数必须 >= 1（=dp）")
+    uniq = generate_unique_tokens(tokenizer_path, _ordinary_warmup_seed(seed), 3, rows_n)
+    lens = [max(4, int(x)) for x in (lengths or [4])]
+    pool = suffix_pool or []
+    out = []
+    for idx in range(rows_n):
+        length = lens[idx % len(lens)]
+        need = max(0, length - 3)
+        suffix = ""
+        if need > 0 and pool:
+            suffix = _truncate_or_pad_text(tokenizer, pool[idx % len(pool)], need)
+        out.append(uniq[idx] + suffix)
+    return out
+
+
 def create_multi_prefix_dataset(tokenizer_path: str, input_len: int, number: int, save_path, prefix_flag, dp, repeat_rate, seed, prefix_num,
-                                length_mean=None, length_std=None, length_min=None, length_max=None):
+                                length_mean=None, length_std=None, length_min=None, length_max=None,
+                                length_mix=None, prefix_mode="per_tier", fixed_names=False):
     base_name = os.path.basename(os.path.normpath(tokenizer_path))
+    if length_mix:
+        # 多档位（离散档位配比 + 逐档命中率）：per_tier 逐档独立前缀 / shared 单池截断
+        return _create_mix_dataset(tokenizer_path, input_len, number, save_path, base_name, prefix_flag,
+                                   dp, repeat_rate, seed, prefix_num, length_mix, prefix_mode, fixed_names)
     use_variable_length = (
         (length_mean is not None and length_std is not None)
         or (length_min is not None and length_max is not None)
@@ -264,27 +306,35 @@ def create_multi_prefix_dataset(tokenizer_path: str, input_len: int, number: int
 
     # -------- 定长前缀数据集（原有逻辑）--------
     prefix_len = int(input_len * repeat_rate)
+    ordinary_warmup = (repeat_rate < 1 and prefix_len <= 0)
     prefix_data = []
-    prefix_data = create_dataset(tokenizer_path, prefix_len, prefix_num, 1)
-    if prefix_data is None:
-        _abort_dataset_failed()
-
     prefix_dataset = []
-    for i in range(prefix_num):
-        for j in range(dp):
-            prefix_dataset.append(prefix_data[i])
+    prefix_path = ""
+    if ordinary_warmup:
+        # hit=0（repeat_rate=0）：不写空前缀行；正式数据集行仍为 3 唯一 token + 后缀
+        prefix_data = [""] * max(1, int(prefix_num))
+    else:
+        prefix_data = create_dataset(tokenizer_path, prefix_len, prefix_num, 1)
+        if prefix_data is None:
+            _abort_dataset_failed()
 
-    prefix_path = os.path.join(save_path, f'prefix-GSM8K-in{prefix_len}-num{dp*prefix_num}-{base_name}.jsonl')
-    write_data(prefix_path, prefix_dataset, dp*prefix_num)
-    if repeat_rate >= 1:
-        dataset_path = os.path.join(save_path, f'GSM8K-in{prefix_len}-num{number}-{base_name}-repeatRate{repeat_rate}.jsonl')
-        write_data(dataset_path, prefix_dataset, number)
-        return prefix_path, dataset_path
+        for i in range(prefix_num):
+            for j in range(dp):
+                prefix_dataset.append(prefix_data[i])
+
+        prefix_path = os.path.join(save_path, f'prefix-GSM8K-in{prefix_len}-num{dp*prefix_num}-{base_name}.jsonl')
+        write_data(prefix_path, prefix_dataset, dp*prefix_num)
+        if repeat_rate >= 1:
+            dataset_path = os.path.join(save_path, f'GSM8K-in{prefix_len}-num{number}-{base_name}-repeatRate{repeat_rate}.jsonl')
+            write_data(dataset_path, prefix_dataset, number)
+            return prefix_path, dataset_path
 
     # 前缀后插入3个随机token
     uniq_token_set = generate_unique_tokens(tokenizer_path, seed, 3, number)
     # 后缀数据
     suffix_len = int(input_len - prefix_len - 3)
+    if ordinary_warmup and suffix_len < 0:
+        suffix_len = 0
     suffix_dataset = create_dataset(tokenizer_path, suffix_len, number, 0)
     if suffix_dataset is None:
         _abort_dataset_failed()
@@ -294,13 +344,24 @@ def create_multi_prefix_dataset(tokenizer_path: str, input_len: int, number: int
     data_len = 0
     pbar = tqdm(total=number, desc="Stitching dataset", unit="row") if tqdm else None
     while data_len < number:
-        single_data = prefix_data[data_len % prefix_num] + uniq_token_set[data_len] + suffix_dataset[data_len]
+        prefix_text = "" if ordinary_warmup else prefix_data[data_len % prefix_num]
+        single_data = prefix_text + uniq_token_set[data_len] + suffix_dataset[data_len]
         dataset.append(single_data)
         data_len += 1
         if pbar:
             pbar.update(1)
     if pbar:
         pbar.close()
+
+    if ordinary_warmup:
+        warms = int(dp)
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+        warm_rows = _build_ordinary_warmup_rows(
+            tokenizer_path, tokenizer, [input_len], warms, seed, suffix_dataset)
+        prefix_path = os.path.join(save_path, f'warmup-GSM8K-in{input_len}-num{warms}-{base_name}.jsonl')
+        write_data(prefix_path, warm_rows, warms)
+        logging.info("  [普通预热] %s（%d 行；与正式数据集无公共前缀，不制造命中）"
+                     % (prefix_path, warms))
 
     dataset_path = os.path.join(save_path, f'GSM8K-in{input_len}-num{number}-{base_name}-repeatRate{repeat_rate}.jsonl')
     write_data(dataset_path, dataset, number)
@@ -332,8 +393,11 @@ def _create_prefix_dataset_variable(tokenizer_path, input_len, number, save_path
     for i in range(prefix_num):
         for j in range(dp):
             prefix_dataset.append(prefix_data[i])
-    prefix_path = os.path.join(save_path, f'prefix-GSM8K-in{max_common_len}-num{dp*prefix_num}-{base_name}.jsonl')
-    write_data(prefix_path, prefix_dataset, dp*prefix_num)
+    ordinary_warmup = (max_common_len <= 0)
+    prefix_path = ""
+    if not ordinary_warmup:
+        prefix_path = os.path.join(save_path, f'prefix-GSM8K-in{max_common_len}-num{dp*prefix_num}-{base_name}.jsonl')
+        write_data(prefix_path, prefix_dataset, dp*prefix_num)
     if repeat_rate >= 1:
         dataset_path = os.path.join(save_path, f'GSM8K-in{max_common_len}-num{number}-{base_name}-repeatRate{repeat_rate}.jsonl')
         write_data(dataset_path, prefix_dataset, number)
@@ -351,6 +415,15 @@ def _create_prefix_dataset_variable(tokenizer_path, input_len, number, save_path
         _abort_dataset_failed()
 
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+
+    if ordinary_warmup:
+        warms = int(dp)
+        warm_rows = _build_ordinary_warmup_rows(
+            tokenizer_path, tokenizer, real_lens, warms, seed, suffix_pool)
+        prefix_path = os.path.join(save_path, f'warmup-GSM8K-in{max(real_lens) if real_lens else input_len}-num{warms}-{base_name}.jsonl')
+        write_data(prefix_path, warm_rows, warms)
+        logging.info("  [普通预热] %s（%d 行；与正式数据集无公共前缀，不制造命中）"
+                     % (prefix_path, warms))
 
     # 逐条拼接
     dataset = []
@@ -403,3 +476,254 @@ def parse_prefix_ratio(r: str) -> float:
     if not (0.0 <= v <= 1.0):
         raise ValueError("prefix-ratio 必须在 [0,1] 区间或百分数 [0%,100%]")
     return v
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 多档位（length_mix）支持
+#
+# 语义：spec = "L1:pct1[:h1],L2:pct2[:h2],..."；L=目标 token 长度（可带 k 后缀=×1024）；
+#       pct=该档请求占比（和须≈100）；h=该档命中率（[0,1)，缺省回落 --repeat_rate）。
+# 生成：
+#   per_tier（默认）：每档独立前缀池（长度 round(L_t*h_t)），数据集行绑定本档前缀；
+#                    前缀文件 = Σ_{h>0} P×dp 行，按"档 → 种类 → dp 份"排列（行序不变式）。
+#   shared         ：单池 P 条（长度 max round(L*h)），逐行截断（上游原语义）。
+# 命中率：行首 round(L*h) token 与预热文本一致，随后 3 个唯一 token 打断 ⇒ 该行命中 ≈ h_t；
+#         聚合 h_eff = Σ(c_i·L_i·h_i)/Σ(c_i·L_i)，供 --repeat_rate / params.prefix_cache_hit_rate。
+# 注意：本文件的 parse/allocate/h_eff 与 SKILL `scripts/derive/mix_spec.py` 是同一算法，
+#       改一处必须同步改另一处（SKILL 侧有对拍用例）。
+# ─────────────────────────────────────────────────────────────────────────────
+
+GENERATOR_VERSION = "mix-1"
+
+_MIX_PREFIX_MODE = ("per_tier", "shared")
+
+
+def parse_length_mix(spec, default_h=None):
+    """length_mix 字符串 → [{"L":int,"pct":float,"h":float|None}]（保持输入顺序）。"""
+    items = []
+    for raw in str(spec or "").split(","):
+        part = raw.strip()
+        if not part:
+            continue
+        fields = [x.strip() for x in part.split(":")]
+        if len(fields) < 2 or len(fields) > 3:
+            raise ValueError("length_mix 项格式应为 L:pct[:h]: %r" % (part,))
+        l_s, pct_s = fields[0].lower(), fields[1]
+        mult = 1
+        if l_s.endswith("k"):
+            l_s, mult = l_s[:-1].strip(), 1024
+        try:
+            length = int(round(float(l_s) * mult))
+            pct = float(pct_s)
+        except ValueError as exc:
+            raise ValueError("length_mix 项无法解析: %r" % (part,)) from exc
+        h = None
+        if len(fields) == 3:
+            try:
+                h = float(fields[2])
+            except ValueError as exc:
+                raise ValueError("length_mix 命中率无法解析: %r" % (part,)) from exc
+            if not (0.0 <= h < 1.0):
+                raise ValueError("length_mix 命中率必须在 [0,1): %r" % (part,))
+        if length <= 0 or pct <= 0:
+            raise ValueError("length_mix 长度/占比必须为正: %r" % (part,))
+        items.append({"L": length, "pct": pct, "h": h})
+    if not items:
+        raise ValueError("length_mix 为空")
+    total = sum(i["pct"] for i in items)
+    if not (99.0 <= total <= 101.0):
+        raise ValueError("length_mix 占比之和应≈100，实际 %g" % total)
+    if default_h is not None and not (0.0 <= float(default_h) < 1.0):
+        raise ValueError("--repeat_rate 必须在 [0,1)（length_mix 下不允许 >=1）")
+    return items
+
+
+def allocate_counts(items, total):
+    """最大余数法 + 每个非零占比档至少 1 条，Σ == total。"""
+    if total <= 0:
+        raise ValueError("data_num 必须为正")
+    quotas = [i["pct"] * total / 100.0 for i in items]
+    counts = [max(1, int(math.floor(q))) if q > 0 else 0 for q in quotas]
+    diff = total - sum(counts)
+    while diff > 0:
+        idx = max(range(len(items)), key=lambda i: quotas[i] - counts[i])
+        counts[idx] += 1
+        diff -= 1
+    while diff < 0:
+        cand = [i for i in range(len(items)) if counts[i] > 1]
+        if not cand:
+            raise ValueError("data_num 小于档位数，无法满足每档至少 1 条")
+        idx = min(cand, key=lambda i: (counts[i], -quotas[i]))
+        counts[idx] -= 1
+        diff += 1
+    return counts
+
+
+def resolve_tier_h(item, default_h):
+    """该档生效命中率：显式 :h 优先，否则回落 --repeat_rate（上游"重复率"原语义）。"""
+    h = item.get("h")
+    return float(default_h) if h is None else float(h)
+
+
+def build_mix_plan(items, counts, seed, default_h):
+    """seed 洗牌 + 最长档稳定置尾；返回 [(tier_idx, L, h, plen), ...]（Σ=Σcounts）。"""
+    rows = []
+    for idx, (item, n) in enumerate(zip(items, counts)):
+        h = resolve_tier_h(item, default_h)
+        plen = 0 if h <= 0 else max(0, min(item["L"], int(round(item["L"] * h))))
+        rows.extend([(idx, item["L"], h, plen)] * n)
+    rng = random.Random(seed)
+    rng.shuffle(rows)
+    longest = max(range(len(items)), key=lambda i: items[i]["L"])
+    rows.sort(key=lambda row: row[0] == longest)
+    return rows
+
+
+def mix_plan_summary(length_mix, data_num, default_h, seed):
+    """解析 + 校验 + 分配 + 行序 + h_eff（单一真源；生成与 manifest 都读它）。"""
+    items = parse_length_mix(length_mix, default_h)
+    if len(items) > data_num:
+        raise ValueError("档位数 %d > data_num %d（每档至少 1 条）" % (len(items), data_num))
+    counts = allocate_counts(items, data_num)
+    rows = build_mix_plan(items, counts, seed, default_h)
+    tiers = []
+    for item, n in zip(items, counts):
+        h = resolve_tier_h(item, default_h)
+        plen = 0 if h <= 0 else max(0, min(item["L"], int(round(item["L"] * h))))
+        if item["L"] < 4:
+            raise ValueError("档位长度 %d < 4（需容纳 3 个唯一 token）" % item["L"])
+        if h > 0:
+            if plen < 128:
+                raise ValueError("档位 L=%d h=%g → 前缀 %d token < 128（不足 1 个 block）"
+                                 % (item["L"], h, plen))
+            if plen + 3 > item["L"]:
+                raise ValueError("档位 L=%d h=%g → 前缀 %d + 3 > L（后缀为负）"
+                                 % (item["L"], h, plen))
+        tiers.append({"L": item["L"], "pct": item["pct"], "h": h, "plen": plen, "count": n})
+    denom = sum(t["count"] * t["L"] for t in tiers)
+    numer = sum(t["count"] * t["L"] * t["h"] for t in tiers)
+    h_eff = (numer / denom) if denom > 0 else 0.0
+    return {"items": items, "counts": counts, "rows": rows, "tiers": tiers, "h_eff": h_eff}
+
+
+def _mix_tag(tiers, h_eff, prefix_mode):
+    return "M%d-H%.3f-%s" % (len(tiers), h_eff, prefix_mode)
+
+
+def _create_mix_dataset(tokenizer_path, input_len, number, save_path, base_name, prefix_flag,
+                        dp, repeat_rate, seed, prefix_num, length_mix, prefix_mode, fixed_names):
+    """多档位数据集生成（prefix_flag=0 表示普通集：离散档位、无前缀）。"""
+    if prefix_mode not in _MIX_PREFIX_MODE:
+        raise ValueError("prefix_mode 非法: %r（per_tier/shared）" % (prefix_mode,))
+    if repeat_rate >= 1:
+        raise ValueError("length_mix 与 repeat_rate>=1 互斥（repeat_rate>=1 会把数据集折叠成前缀行）")
+    summary = mix_plan_summary(length_mix, number, repeat_rate, seed)
+    tiers, rows, h_eff = summary["tiers"], summary["rows"], summary["h_eff"]
+    tag = _mix_tag(tiers, h_eff, prefix_mode)
+    logging.info("[多档位] %s  mode=%s  档位数=%d  h_eff=%.4f"
+                 % (length_mix, prefix_mode, len(tiers), h_eff))
+    for t in tiers:
+        logging.info("  档位 L=%d pct=%g h=%g → prefix_len=%d count=%d (mod128=%d)"
+                     % (t["L"], t["pct"], t["h"], t["plen"], t["count"], t["plen"] % 128))
+
+    # ---- 普通数据集（无前缀）：离散档位 + 无前缀 ----
+    if prefix_flag == 0:
+        max_len = max(row[1] for row in rows)
+        long_texts = create_dataset(tokenizer_path, max_len, number, 0)
+        if long_texts is None:
+            _abort_dataset_failed()
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+        dataset = [_truncate_or_pad_text(tokenizer, long_texts[i], rows[i][1])
+                   for i in range(number)]
+        name = "full.jsonl" if fixed_names else "GSM8K-%s-num%d-%s.jsonl" % (tag, number, base_name)
+        dataset_path = os.path.join(save_path, name)
+        write_data(dataset_path, dataset, number)
+        return "", dataset_path
+
+    # ---- 前缀数据集 ----
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+    plens = [t["plen"] for t in tiers]
+    ordinary_warmup = all(int(p) <= 0 for p in plens)
+    prefix_rows = []
+    pools = {}
+    if prefix_mode == "per_tier":
+        for t_idx, plen in enumerate(plens):
+            if plen <= 0:
+                continue
+            pool = create_dataset(tokenizer_path, plen, prefix_num, 1)
+            if pool is None:
+                _abort_dataset_failed()
+            pools[t_idx] = pool
+            # 行序不变式：档内"种类 → dp 份"连续块；预热并发=dp 轮询下
+            # 每个 engine 恰好拿到该档全部 P 种前缀（乱序=静默掉命中率）
+            for k in range(prefix_num):
+                prefix_rows.extend([pool[k]] * dp)
+    else:
+        max_plen = max(plens) if plens else 0
+        if max_plen > 0:
+            pool = create_dataset(tokenizer_path, max_plen, prefix_num, 1)
+            if pool is None:
+                _abort_dataset_failed()
+            pools["shared"] = pool
+            for k in range(prefix_num):
+                prefix_rows.extend([pool[k]] * dp)
+
+    prefix_path = ""
+    if prefix_rows:
+        name = "prefix.jsonl" if fixed_names else "prefix-%s-%s.jsonl" % (tag, base_name)
+        prefix_path = os.path.join(save_path, name)
+        write_data(prefix_path, prefix_rows, len(prefix_rows))
+        logging.info("  前缀文件: %s（%d 行 = dp %d × P %d × h>0 档位数 %d）"
+                     % (prefix_path, len(prefix_rows), dp, prefix_num,
+                        sum(1 for p in plens if p > 0)))
+    elif ordinary_warmup:
+        logging.info("  [退化] 全档 h=0：不生成共享前缀文件，转普通预热数据集（行数=dp）")
+    else:
+        logging.info("  [退化] 全档 h=0：不生成前缀文件（等价无前缀普通数据集）")
+
+    suffix_needs = [max(0, row[1] - row[3] - 3) for row in rows]
+    max_suffix = max(suffix_needs) if suffix_needs else 0
+    suffix_pool = None
+    if max_suffix > 0:
+        suffix_pool = create_dataset(tokenizer_path, max_suffix, number, 0)
+        if suffix_pool is None:
+            _abort_dataset_failed()
+    uniq_token_set = generate_unique_tokens(tokenizer_path, seed, 3, number)
+
+    dataset = []
+    counters = {}
+    for idx, (t_idx, length, _h, plen) in enumerate(rows):
+        if plen > 0 and prefix_mode == "per_tier":
+            k = counters.get(t_idx, 0)
+            counters[t_idx] = k + 1
+            prefix_text = pools[t_idx][k % prefix_num]
+        elif plen > 0:
+            prefix_text = _truncate_or_pad_text(tokenizer, pools["shared"][idx % prefix_num], plen)
+        else:
+            prefix_text = ""
+        need = suffix_needs[idx]
+        suffix_text = (_truncate_or_pad_text(tokenizer, suffix_pool[idx], need)
+                       if need > 0 and suffix_pool is not None else "")
+        dataset.append(prefix_text + uniq_token_set[idx] + suffix_text)
+
+    name = "full.jsonl" if fixed_names else "GSM8K-%s-num%d-%s.jsonl" % (tag, number, base_name)
+    dataset_path = os.path.join(save_path, name)
+    write_data(dataset_path, dataset, number)
+    logging.info("  数据集: %s（%d 行）" % (dataset_path, number))
+
+    if ordinary_warmup:
+        warms = int(dp)
+        # 行数固定=dp（与 --dp 预热并发/契约一致）；长度按档位降序轮转，
+        # 不按 rows 洗牌后的行序取前几行（最长档固定置尾，否则小 dp 会漏暖最大 prefll 图）。
+        # 边界：dp < 档位数时只覆盖最长 dp 个档（需全档覆盖请保证 dp>=档位数；见 business-modeling.md）。
+        warm_lengths = [t["L"] for t in sorted(tiers, key=lambda _t: -int(_t["L"]))]
+        warm_rows = _build_ordinary_warmup_rows(
+            tokenizer_path, tokenizer, warm_lengths, warms, seed, suffix_pool)
+        if fixed_names:
+            warm_name = MIX_WARMUP_NAME
+        else:
+            warm_name = "warmup-GSM8K-%s-num%d-%s.jsonl" % (tag, warms, base_name)
+        prefix_path = os.path.join(save_path, warm_name)
+        write_data(prefix_path, warm_rows, warms)
+        logging.info("  普通预热数据集: %s（%d 行 = dp=%d；与正式数据/彼此无公共前缀）"
+                     % (prefix_path, warms, warms))
+    return prefix_path, dataset_path

@@ -92,6 +92,10 @@ POD_INFO = []
 | --length_std | int|输入长度标准差|
 | --length_min | int|输入长度最小值|
 | --length_max | int|输入长度最大值|
+| --length_mix | str | 多档位离散配比 `"L1:pct1[:h1],L2:pct2[:h2],..."`：L=目标 token 长度（`k` 后缀=×1024）、pct=请求占比（和≈100）、h=该档命中率（`[0,1)`，缺省回落 `--repeat_rate`）。与 `--length_mean/--length_std/--length_min/--length_max`/`--dataset`/`--test_accuracy`/`repeat_rate>=1` 互斥 |
+| --prefix_mode | str | `per_tier`（默认，每档独立前缀池）/ `shared`（单池+逐行截断）；仅 `--length_mix` 时生效；**同时影响 `--prefix_num` 语义**：per_tier=每档种类数，shared=全局种类数 |
+| --generate-only | bool | 只生成数据集并打印 `dataset=/prefix=/h_eff=`（普通预热另打印 `warmup=`）后退出（不预热/不压测）；配合 `--dataset-out`，按内容签名幂等（未变化则秒级跳过） |
+| --dataset-out | str | `--generate-only` 的输出目录（固定名 `full.jsonl`/`prefix.jsonl`，普通预热为 `full.jsonl`/`warmup.jsonl`，附 `manifest.json`） |
 | --reset_corpus | bool | 压测前清理数据集已使用记录（picked_ids.txt），默认 false |
 
 ### ※ 数据集生成逻辑
@@ -257,9 +261,20 @@ python3 aisbench_test.py --reset_corpus <其余参数保持不变>
 
 ## 3、ais_bench: error: unrecognized arguments: --num-warmups
 
-解决方案：修改aisbench_test.py，搜索并删除 `--num-warmups 0`
+解决方案：**升级 ais_bench 到 v3.1+**（v3.0 线没有该参数）。`--num-warmups 0` 是工具**必须**下发的
+（用于关掉 ais_bench 自带预热，避免与工具的“前缀预热”重复预热污染 `/metrics` 差分），
+**不要删除它**；删掉会导致双重预热、命中率与延迟失真。
 
-※ `--num-warmups`参数为aisbench最新版本功能，使用时需配置为0，详情参考[aisbench github](https://github.com/AISBench/benchmark)官网，文档路径：docs/source_zh_cn/base_tutorials/all_params/cli_args.md
+```bash
+# 二选一
+pip uninstall -y ais-bench-benchmark && pip install -e <v3.1+ 源码>/benchmark
+# 或：用镜像内 v3.1+ 离线包重装（装完 `ais_bench --help` 应能看到 --num-warmups）
+```
+
+SKILL 侧 `phase2_tool_params.sh` 的 `aisbench_auto` 依赖闸会自动校验该参数；
+需要自动覆盖安装时设 `AISBENCH_AUTO_UPGRADE=1` 重跑 Phase 2。
+
+※ `--num-warmups` 参数为 aisbench 新版本功能，使用时需配置为 0，详情参考[aisbench github](https://github.com/AISBench/benchmark)官网，文档路径：docs/source_zh_cn/base_tutorials/all_params/cli_args.md
 
 ## 4、常用shell固定并发测试脚本
 
@@ -297,3 +312,27 @@ b. 发送curl命令
 curl -s http://{ip_address}:{port}/metrics | grep prefix
 ```
 正常情况返回vllm:prefix_cache_queries和vllm:prefix_cache_hits信息
+
+9、测试**多档位离散配比**（30% 8k + 70% 32k，两档命中率 0.6 / 0.2），默认逐档独立前缀：
+
+```bash
+# h_eff = Σ(c·L·h)/Σ(c·L) = 0.2387（300 条：90×8192×0.6 + 210×32768×0.2 → / (90×8192 + 210×32768)）
+python3 aisbench_test.py --length_mix "8192:30:0.6,32768:70:0.2" \
+    --output_len 448 --data_num 300 --concurrency 64 --dataset_type prefix_cache \
+    --prefix_test --prefix_num 1 --repeat_rate 0.2387
+```
+
+> `--repeat_rate` 同时是"未写 `:h` 档位的缺省命中率"和"验收目标"；逐档写全时建议填聚合值
+> `h_eff = Σ(c·L·h)/Σ(c·L)`（工具日志会打印它）。`--prefix_mode shared` 可退回单池+截断。
+
+10、**只生成数据集**（供多次压测复用；按内容签名幂等，未变化则秒级跳过）：
+
+```bash
+python3 aisbench_test.py --generate-only --dataset-out /mnt/datasets/mix \
+    --length_mix "8192:30:0.6,32768:70:0.2" --data_num 300 --dp 8 --prefix_num 1 \
+    --repeat_rate 0.2387 --dataset_type prefix_cache
+# → dataset=<abs>  prefix=<abs>  h_eff=<值>
+```
+
+> 产物固定为 `<dir>/full.jsonl` + `<dir>/prefix.jsonl` + `<dir>/manifest.json`（manifest 最后写＝完成标记）；
+> 运行期用 `--dataset`/`--dataset_prefix` 指回这两个文件即可（不再生成）。
