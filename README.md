@@ -85,7 +85,8 @@ POD_INFO = []
 | --prefix_num | int | 前缀个数，默认值1 |
 | --repeat_rate| str | 数据集前缀重复率，默认值0.5，支持格式：百分比如 "50%" 或小数如 "0.5" |
 | --prefix_test| bool | 是否在全量数据集测试前，先测试一遍前缀，默认值false|
-| --seed| int | 随机种子，仅适用生成带前缀数据集，不同seed生成的随机token不重复，默认值1 |
+| --seed | int | 随机种子，默认值 1。控制部分前缀后的 3 个随机 token，也用于变长采样。 |
+| --prefix_seed | int | 可选，仅用于定长、100% 单前缀的 GSM8K 选题。省略时按原规则随机抽取未使用的题目。 |
 | --dp| int | dp域数量，默认值1 ，保证模型推理时前缀会预热到每个dp域上|
 | --reverse_dataset | bool | 按 prefix_num 分块生成回文全量数据集，默认 false |
 | --length_mean | int|输入长度均值|
@@ -100,7 +101,15 @@ POD_INFO = []
 
 后缀：随机挑选一条GSM8K数据（可能重复），重复/截取到固定长度
 
-完整数据集 = 前缀 + 3个随机token（--seed控制） + 后缀
+前缀重复率低于 100% 时，完整数据集 = 前缀 + 3 个随机 token（`--seed` 控制）+ 后缀。
+
+前缀重复率为 100% 时，完整请求直接复用前缀，不插入随机 token。定长单前缀复测可加 `--prefix_seed`，例如
+
+```bash
+python3 aisbench_test.py --input_len 2048 --output_len 128 --data_num 16 --concurrency 4 --dataset_type prefix_cache --prefix_num 1 --repeat_rate 100% --prefix_test --prefix_seed 42
+```
+
+在语料内容和行序相同的情况下，同一 `--prefix_seed` 会选中同一题。工具记录从 1 开始的行号，预热和正式请求使用相同前缀。不同种子可能抽到同一题。该模式不读写 `picked_ids.txt`，不能与 `--reset_corpus`、外部数据集或变长参数一起使用。
 
 ### ※ 前缀数据集结构说明
 
@@ -125,7 +134,7 @@ def!@#
 ...
 ```
 
-3、随机种子seed：seed不同则生成的随机token不同
+3、随机种子 `--seed` 控制部分前缀后的随机 token。每行用 `seed + 行下标` 采样，行内的 3 个 token ID 互不重复，跨行或跨次可能重复。
 
 ```
 # 前缀重复率50%，前缀个数1，不同seed的数据集示例
