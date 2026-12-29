@@ -1,22 +1,25 @@
 import json
+import logging
 import random
 import os
 
 
 class DataPicker:
-    def __init__(self, jsonl_file, record_file="picked_ids.txt", prefix_flag=0):
+    def __init__(self, jsonl_file, record_file="picked_ids.txt", prefix_flag=0, *, prefix_seed=None):
         """
         初始化挑选器
 
         Args:
             jsonl_file: GSM8K数据集文件路径
             record_file: 记录已挑选数据编号的文件路径
+            prefix_seed: 指定时从完整语料复现单个前缀，不读写随机抽题历史
         """
         self.jsonl_file = jsonl_file
         self.record_file = record_file
         self.total_lines = self._count_lines()
-        self.picked_ids = self._load_picked_ids()
         self.prefix_flag = prefix_flag
+        self.prefix_seed = prefix_seed if prefix_flag == 1 else None
+        self.picked_ids = self._load_picked_ids() if self.prefix_seed is None else set()
 
     def _count_lines(self):
         """统计jsonl文件总行数"""
@@ -50,7 +53,12 @@ class DataPicker:
         """
 
         # 获取可选的编号列表
-        if self.prefix_flag == 1:
+        if self.prefix_seed is not None:
+            if not self.total_lines:
+                raise ValueError("Cannot select a prefix from an empty corpus")
+            selected_id = random.Random(self.prefix_seed).randrange(self.total_lines)
+            logging.info("GSM8K prefix_seed=%d, line=%d", self.prefix_seed, selected_id + 1)
+        elif self.prefix_flag == 1:
             # 不重复模式：从未挑选的编号中选择
             available_ids = self.get_unpicked_ids()
             if not available_ids:

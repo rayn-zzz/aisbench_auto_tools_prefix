@@ -23,7 +23,7 @@ def _abort_dataset_failed():
     raise SystemExit(1)
 
 
-def create_dataset(tokenizer_path: str, input_len: int, number: int, prefix_flag):
+def create_dataset(tokenizer_path: str, input_len: int, number: int, prefix_flag, *, prefix_seed=None):
 
     logging.info(f"加载tokenizer: {tokenizer_path}")
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
@@ -36,7 +36,7 @@ def create_dataset(tokenizer_path: str, input_len: int, number: int, prefix_flag
     while len(output_samples) < number and attempts < max_attempts:
         attempts += 1
         # 随机选择一条文本
-        picker = DataPicker("./GSM8K.jsonl", "./picked_ids.txt", prefix_flag)
+        picker = DataPicker("./GSM8K.jsonl", "./picked_ids.txt", prefix_flag, prefix_seed=prefix_seed)
         raw_text = picker.pick_one()
         if raw_text is None:
             break
@@ -221,16 +221,21 @@ def _truncate_or_pad_text(tokenizer, text, target_len):
 
 def create_multi_prefix_dataset(tokenizer_path: str, input_len: int, number: int, save_path, prefix_flag, dp, repeat_rate, seed, prefix_num,
                                 length_mean=None, length_std=None, length_min=None, length_max=None,
-                                length_mix=None, prefix_mode="per_tier", fixed_names=False):
+                                length_mix=None, prefix_mode="per_tier", fixed_names=False,
+                                *, prefix_seed=None):
     base_name = os.path.basename(os.path.normpath(tokenizer_path))
-    if length_mix:
-        # 多档位（离散档位配比 + 逐档命中率）：per_tier 逐档独立前缀 / shared 单池截断
-        return _create_mix_dataset(tokenizer_path, input_len, number, save_path, base_name, prefix_flag,
-                                   dp, repeat_rate, seed, prefix_num, length_mix, prefix_mode, fixed_names)
     use_variable_length = (
         (length_mean is not None and length_std is not None)
         or (length_min is not None and length_max is not None)
     )
+    if prefix_seed is not None and (
+        length_mix or prefix_flag != 1 or use_variable_length or repeat_rate != 1.0 or prefix_num != 1
+    ):
+        raise ValueError("prefix_seed requires a fixed-length 100% single prefix")
+    if length_mix:
+        # 多档位（离散档位配比 + 逐档命中率）：per_tier 逐档独立前缀 / shared 单池截断
+        return _create_mix_dataset(tokenizer_path, input_len, number, save_path, base_name, prefix_flag,
+                                   dp, repeat_rate, seed, prefix_num, length_mix, prefix_mode, fixed_names)
 
     # ========== 普通数据集（无前缀）==========
     if prefix_flag == 0:
@@ -271,8 +276,7 @@ def create_multi_prefix_dataset(tokenizer_path: str, input_len: int, number: int
 
     # -------- 定长前缀数据集（原有逻辑）--------
     prefix_len = int(input_len * repeat_rate)
-    prefix_data = []
-    prefix_data = create_dataset(tokenizer_path, prefix_len, prefix_num, 1)
+    prefix_data = create_dataset(tokenizer_path, prefix_len, prefix_num, 1, prefix_seed=prefix_seed)
     if prefix_data is None:
         _abort_dataset_failed()
 
