@@ -23,12 +23,19 @@ _TOOL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _TOOL_DIR not in sys.path:
     sys.path.insert(0, _TOOL_DIR)
 
-# torch/transformers 缺失时用最小桩（存在则保留真实模块，后面仍会替换 AutoTokenizer）
-if "torch" not in sys.modules:
+# torch/transformers 缺失或不可用时用最小桩；可用时保留真实模块
+try:
+    import torch  # noqa: F401
+except Exception:
+    sys.modules.pop("torch", None)
     _fake_torch = types.ModuleType("torch")
     _fake_torch.manual_seed = lambda *a, **k: None
     sys.modules["torch"] = _fake_torch
-if "transformers" not in sys.modules:
+try:
+    import transformers  # noqa: F401
+except Exception:
+    for _name in [n for n in sys.modules if n == "transformers" or n.startswith("transformers.")]:
+        sys.modules.pop(_name, None)
     _fake_tr = types.ModuleType("transformers")
     _fake_tr.AutoTokenizer = object
     sys.modules["transformers"] = _fake_tr
