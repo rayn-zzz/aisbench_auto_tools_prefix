@@ -37,6 +37,8 @@ def parse_arguments():
     parser.add_argument("--repeat_rate", type=str, default="0", help="dataset repeat rate")
     parser.add_argument("--prefix_test", action='store_true', default=False, help="test prefix dataset firstly")
     parser.add_argument("--seed", type=int, default=1, help="dataset random seed")
+    parser.add_argument("--prefix_seed", type=int, default=None,
+                        help="replay a GSM8K question for a fixed-length, 100% single prefix")
     parser.add_argument("--dp", type=int, default=1, help="dp size")
     parser.add_argument("--warmup_output_len", type=int, default=1,
                         help="prefix-warmup output length; 1 keeps legacy, >0 uses N, <=0 follows --output_len")
@@ -59,7 +61,18 @@ def parse_arguments():
     parser.add_argument("--dataset-out", type=str, default="none",
                         help="output dir for --generate-only (fixed names full.jsonl/prefix.jsonl; "
                              "ordinary hit=0 warmup uses full.jsonl/warmup.jsonl)")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.prefix_seed is not None:
+        if (args.dataset != "none" or args.dataset_type != "prefix_cache"
+                or args.prefix_num != 1 or parse_prefix_ratio(args.repeat_rate) != 1.0
+                or bool(args.length_mix)
+                or any(v is not None for v in (args.length_mean, args.length_std,
+                                               args.length_min, args.length_max))):
+            parser.error("--prefix_seed requires a generated fixed-length prefix_cache "
+                         "dataset with --prefix_num 1 and --repeat_rate 1.0")
+        if args.reset_corpus:
+            parser.error("--prefix_seed does not use the corpus history; omit --reset_corpus")
+    return args
 
 def symlink_force(target, link_name):
     logging.info(f"make symlink: {link_name} ==> {target}")
@@ -74,7 +87,8 @@ def symlink_force(target, link_name):
 
 def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_path, prefix_num, repeat_rate, seed,
                          length_mean=None, length_std=None, length_min=None, length_max=None,
-                         length_mix=None, prefix_mode="per_tier", fixed_names=False, dp=None):
+                         length_mix=None, prefix_mode="per_tier", fixed_names=False, dp=None,
+                         *, prefix_seed=None):
     if not os.path.exists(dataset_path):
         logging.warning(f"dataset work path {dataset_path} not exist. creating it automatically.")
         os.makedirs(dataset_path, exist_ok=True)
@@ -88,7 +102,7 @@ def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_
     if dataset_type == "prefix_cache":
         prefix_jsonl_path, dataset_jsonl_path = create_multi_prefix_dataset(model_path,input_len,data_num,dataset_path,1,dp_eff,repeat_rate,seed,prefix_num,
                                                                              length_mean, length_std, length_min, length_max,
-                                                                             **_mix_kw)
+                                                                             prefix_seed=prefix_seed, **_mix_kw)
         logging.info("[完成] 数据集已生成：")
         _rows = 0
         if prefix_jsonl_path:
@@ -791,7 +805,8 @@ if __name__ == '__main__':
     if dataset_path_input == "none":
         src_file_prefix,src_file_data = create_gsm8k_dataset(dataset_type, input_len, data_num, MODEL_PATH, DATASET_PATH, prefix_num, repeat_rate, seed,
                                                               length_mean, length_std, length_min, length_max,
-                                                              length_mix=length_mix, prefix_mode=prefix_mode)
+                                                              length_mix=length_mix, prefix_mode=prefix_mode,
+                                                              prefix_seed=args.prefix_seed)
     else:
         # 指定数据集路径逻辑
         if not os.path.exists(dataset_path_input):
