@@ -77,6 +77,7 @@ POD_INFO = []
 | --request_rate | float |请求频率，默认0  |
 | --test_type | str |text or stream，测试流式or非流式，默认流式即stream |
 | --dataset | str | 数据集路径，可指定测试数据集，仅限gsm8k格式 |
+| --dataset_prefix | str | 外部数据集场景下的纯前缀文件路径，配合 `--dataset` 与 `--prefix_test` 做前缀预热；要求同时提供 `--dataset`，且与 `--length_mix` 互斥 |
 | --repeat | int | 单条命令的测试次数，默认值1，注：数据采集功能只能采集最后一次测试数据 |
 | --enable_think | bool | DeepSeek V3.1模型开启think功能，默认值false |
 | --test_accuracy | bool | 测试精度，仅支持gsm8k数据集，默认值false |
@@ -85,8 +86,9 @@ POD_INFO = []
 | --prefix_num | int | 前缀个数，默认值1 |
 | --repeat_rate| str | 数据集前缀重复率，默认值0.5，支持格式：百分比如 "50%" 或小数如 "0.5" |
 | --prefix_test| bool | 是否在全量数据集测试前，先测试一遍前缀，默认值false|
+| --warmup_output_len | int | 前缀预热阶段的输出长度：默认 1 保持 legacy，大于 0 使用指定值，小于等于 0 跟随 `--output_len` |
 | --seed | int | 随机种子，默认值 1。控制部分前缀后的 3 个随机 token，也用于变长采样。 |
-| --prefix_seed | int | 可选，仅用于定长、100% 单前缀的 GSM8K 选题。省略时按原规则随机抽取未使用的题目。 |
+| --prefix_seed | int | 可选，仅用于工具自生成的定长、100% 单前缀 `prefix_cache` 数据集（`--prefix_num 1`、`--repeat_rate 100%`）的 GSM8K 选题；省略时按原规则随机抽取未使用的题目。 |
 | --dp| int | dp域数量，默认值1 ，保证模型推理时前缀会预热到每个dp域上|
 | --reverse_dataset | bool | 按 prefix_num 分块生成回文全量数据集，默认 false |
 | --length_mean | int|输入长度均值|
@@ -97,6 +99,7 @@ POD_INFO = []
 | --prefix_mode | str | `per_tier`（默认，每档独立前缀池）/ `shared`（单池+逐行截断）；仅 `--length_mix` 时生效；**同时影响 `--prefix_num` 语义**：per_tier=每档种类数，shared=全局种类数 |
 | --generate-only | bool | 只生成数据集并打印 `dataset=/prefix=/h_eff=`（普通预热另打印 `warmup=`）后退出（不预热/不压测）；配合 `--dataset-out`，按内容签名幂等（未变化则秒级跳过） |
 | --dataset-out | str | `--generate-only` 的输出目录（固定名 `full.jsonl`/`prefix.jsonl`，普通预热为 `full.jsonl`/`warmup.jsonl`，附 `manifest.json`） |
+| --prefix_block_size | int | 可选，默认 `0`=关闭对齐、保持 legacy 精确长度（不会自动按 128 对齐）。显式传入正整数 `N`（如 Qwen3.8-27B hybrid 模型为 `896`，普通模型为 `128`）时，按 `round((prefix_len+T)/N)*N - T` 将服务端有效共享前缀就近对齐到该 block 边界（`T` 为 chat template 固定前缀 token 数）；`--length_mix` 逐档、变长逐行同样对齐；仅对 `prefix_cache` 自生成数据集生效，`repeat_rate>=1`（整份前缀数据集特例）、外部数据集及 `--prefix_seed` 路径不改写；负数报错 |
 | --reset_corpus | bool | 压测前清理数据集已使用记录（picked_ids.txt），默认 false |
 
 ### ※ 数据集生成逻辑
@@ -113,7 +116,13 @@ POD_INFO = []
 python3 aisbench_test.py --input_len 2048 --output_len 128 --data_num 16 --concurrency 4 --dataset_type prefix_cache --prefix_num 1 --repeat_rate 100% --prefix_test --prefix_seed 42
 ```
 
-在语料内容和行序相同的情况下，同一 `--prefix_seed` 会选中同一题。工具记录从 1 开始的行号，预热和正式请求使用相同前缀。不同种子可能抽到同一题。该模式不读写 `picked_ids.txt`，不能与 `--reset_corpus`、外部数据集或变长参数一起使用。
+在语料内容和行序相同的情况下，同一 `--prefix_seed` 会选中同一题。工具记录从 1 开始的行号，预热和正式请求使用相同前缀。不同种子可能抽到同一题。该模式不读写 `picked_ids.txt`，不能与 `--reset_corpus`、`--length_mix`、外部数据集或变长参数一起使用。
+
+若模型 KV block 大小已知，可显式指定 `--prefix_block_size`（不指定时保持 legacy 精确长度，不会按 128 自动对齐），例如：
+
+```bash
+python3 aisbench_test.py --input_len 65536 --output_len 128 --data_num 32 --concurrency 8 --dataset_type prefix_cache --prefix_num 1 --repeat_rate 90% --prefix_test --prefix_block_size 896
+```
 
 ### ※ 前缀数据集结构说明
 

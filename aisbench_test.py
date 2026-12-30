@@ -28,6 +28,9 @@ def parse_arguments():
     parser.add_argument("--dataset", type=str, default="none", help="dataset path")
     parser.add_argument("--dataset_prefix", type=str, default="none",
                         help="prefix-only dataset path for warmup when --dataset is used")
+    parser.add_argument("--prefix_block_size", type=int, default=0,
+                        help="align effective shared prefix length to this block size "
+                             "(e.g. 896 for hybrid Qwen3.8-27B); 0 keeps legacy exact behavior")
     parser.add_argument("--repeat", type=int, default=1, help="number of test repeat times")
     parser.add_argument("--enable_think", action='store_true', default=False, help="enable thinking for ds v3.1")
     parser.add_argument("--test_accuracy", action='store_true', default=False, help="test accuracy")
@@ -88,6 +91,7 @@ def symlink_force(target, link_name):
 def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_path, prefix_num, repeat_rate, seed,
                          length_mean=None, length_std=None, length_min=None, length_max=None,
                          length_mix=None, prefix_mode="per_tier", fixed_names=False, dp=None,
+                         prefix_block_size=0, template_prefix_tokens=None,
                          *, prefix_seed=None):
     if not os.path.exists(dataset_path):
         logging.warning(f"dataset work path {dataset_path} not exist. creating it automatically.")
@@ -97,7 +101,9 @@ def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_
     # `dp` 原先来自脚本 __main__ 的模块级全局；被函数调用（--generate-only/preflight）时
     # 需显式传入，否则 NameError。
     dp_eff = int(dp) if dp is not None else int(globals().get("dp", 1))
-    _mix_kw = dict(length_mix=length_mix, prefix_mode=prefix_mode, fixed_names=fixed_names)
+    _mix_kw = dict(length_mix=length_mix, prefix_mode=prefix_mode, fixed_names=fixed_names,
+                   prefix_block_size=prefix_block_size,
+                   template_prefix_tokens=template_prefix_tokens)
     base_name = os.path.basename(os.path.normpath(model_path))
     if dataset_type == "prefix_cache":
         prefix_jsonl_path, dataset_jsonl_path = create_multi_prefix_dataset(model_path,input_len,data_num,dataset_path,1,dp_eff,repeat_rate,seed,prefix_num,
@@ -446,7 +452,7 @@ def tokenizer_fingerprint(model_path):
 
 
 def compute_mix_sig(summary, prefix_mode, dp, prefix_num, seed, data_num, repeat_rate, model_path,
-                    ordinary_warmup=False):
+                    ordinary_warmup=False, prefix_block_size=0, template_prefix_tokens=0):
     payload = {
         "tiers": [{k: t[k] for k in ("L", "pct", "h", "plen", "count")} for t in summary["tiers"]],
         "mode": prefix_mode,
@@ -461,6 +467,10 @@ def compute_mix_sig(summary, prefix_mode, dp, prefix_num, seed, data_num, repeat
     if ordinary_warmup:
         # 仅普通预热（全档 h=0）纳入 sig；共享前缀路径 payload 保持逐字节不变
         payload["warmup_mode"] = "ordinary"
+    if int(prefix_block_size or 0) > 0:
+        # 仅显式开启 block 对齐时纳入 sig；block=0 的 legacy manifest/sig 保持逐字节不变
+        payload["prefix_block_size"] = int(prefix_block_size)
+        payload["prefix_template_tokens"] = int(template_prefix_tokens or 0)
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
@@ -483,14 +493,18 @@ def validate_mix_args(length_mix, length_mean, length_std, length_min, length_ma
 
 
 def do_generate_only(length_mix, dataset_out, input_len, data_num, dp, prefix_num, repeat_rate,
-                     seed, prefix_mode, reset):
+                     seed, prefix_mode, reset, prefix_block_size=0):
     """--generate-only：sig 命中则复用，否则原子生成；打印 dataset=/prefix=/h_eff= 后返回 0。"""
     out_dir = os.path.abspath(os.path.expanduser(dataset_out))
     os.makedirs(out_dir, exist_ok=True)
-    summary = mix_plan_summary(length_mix, data_num, repeat_rate, seed)
+    block = max(0, int(prefix_block_size or 0))
+    tpl = chat_template_prefix_tokens(MODEL_PATH) if block > 0 else 0
+    summary = mix_plan_summary(length_mix, data_num, repeat_rate, seed,
+                               prefix_block_size=block, template_prefix_tokens=tpl)
     ordinary_warmup = float(summary["h_eff"]) <= 0
     sig = compute_mix_sig(summary, prefix_mode, dp, prefix_num, seed, data_num, repeat_rate, MODEL_PATH,
-                          ordinary_warmup=ordinary_warmup)
+                          ordinary_warmup=ordinary_warmup,
+                          prefix_block_size=block, template_prefix_tokens=tpl)
     manifest_path = os.path.join(out_dir, "manifest.json")
     full_path = os.path.join(out_dir, FIXED_DATASET_NAME)
     prefix_path = os.path.join(out_dir, FIXED_PREFIX_NAME)
@@ -529,7 +543,8 @@ def do_generate_only(length_mix, dataset_out, input_len, data_num, dp, prefix_nu
     try:
         gen_prefix, gen_full = create_gsm8k_dataset(
             "prefix_cache", input_len, data_num, MODEL_PATH, tmp_dir, prefix_num, repeat_rate, seed,
-            length_mix=length_mix, prefix_mode=prefix_mode, fixed_names=True, dp=dp)
+            length_mix=length_mix, prefix_mode=prefix_mode, fixed_names=True, dp=dp,
+            prefix_block_size=block, template_prefix_tokens=tpl)
     except SystemExit:
         raise
     except Exception as exc:  # noqa: BLE001 - 生成失败必须响亮
@@ -572,6 +587,9 @@ def do_generate_only(length_mix, dataset_out, input_len, data_num, dp, prefix_nu
     if ordinary_warmup:
         manifest["warmup_mode"] = "ordinary"
         manifest["warmup"] = final_warmup
+    if block > 0:
+        manifest["prefix_block_size"] = int(block)
+        manifest["prefix_template_tokens"] = int(tpl)
     tmp_manifest = manifest_path + ".tmp"
     with open(tmp_manifest, "w", encoding="utf-8") as stream:
         json.dump(manifest, stream, ensure_ascii=False, indent=2)
@@ -602,7 +620,7 @@ def _mix_manifest_meta(dataset_path):
         return None
 
 
-def check_mix_manifest(dataset_path, dp, prefix_num, data_num, seed):
+def check_mix_manifest(dataset_path, dp, prefix_num, data_num, seed, prefix_block_size=0):
     """运行期轻量校验：本工具生成的数据集必须带 manifest，且 dp/P/data_num/seed 与 argv 一致。"""
     dataset_dir = os.path.dirname(os.path.abspath(dataset_path))
     # 生成件判定：固定名 + 固定父目录（datasets/mix），避免用户自建同名文件被误判
@@ -635,6 +653,16 @@ def check_mix_manifest(dataset_path, dp, prefix_num, data_num, seed):
                 bad.append("%s: manifest=%s argv=%s" % (key, recorded, value))
         except (TypeError, ValueError):
             bad.append("%s: manifest=%r argv=%s" % (key, recorded, value))
+    want_block = int(prefix_block_size or 0)
+    recorded_block = manifest.get("prefix_block_size")
+    try:
+        recorded_block_i = int(recorded_block) if recorded_block is not None else 0
+    except (TypeError, ValueError):
+        recorded_block_i = -1
+    if want_block > 0 or recorded_block is not None:
+        if recorded_block_i != want_block:
+            bad.append("prefix_block_size: manifest=%s argv=%s"
+                       % (recorded_block, want_block))
     if bad:
         logging.error("[mix] 数据集与本次参数不一致（%s）——请重跑 Phase 6 前置生成，"
                       "或删除 %s 后由 launch 重新生成", "; ".join(bad), os.path.dirname(manifest_path))
@@ -683,6 +711,10 @@ if __name__ == '__main__':
     test_type = args.test_type
     dataset_path_input = args.dataset
     dataset_prefix_input = args.dataset_prefix
+    prefix_block_size = int(args.prefix_block_size or 0)
+    if prefix_block_size < 0:
+        logging.error("--prefix_block_size 必须 >= 0（0=legacy 关闭对齐）")
+        sys.exit(1)
     test_times = args.repeat
     enable_think = args.enable_think
     test_accuracy = args.test_accuracy
@@ -727,7 +759,8 @@ if __name__ == '__main__':
                               repeat_rate, dataset_path_input, dataset_prefix_input,
                               test_accuracy, prefix_mode)
             sys.exit(do_generate_only(length_mix, dataset_out, input_len, data_num, dp, prefix_num,
-                                      repeat_rate, seed, prefix_mode, reset_corpus))
+                                      repeat_rate, seed, prefix_mode, reset_corpus,
+                                      prefix_block_size=prefix_block_size))
         except ValueError as exc:
             logging.error("[mix] %s", exc)
             sys.exit(1)
@@ -752,12 +785,18 @@ if __name__ == '__main__':
 
     # 多档位参数校验（形态互斥 + 规格），仅 --length_mix 时生效
     mix_summary = None
+    _dd_eff = prefix_block_size if dataset_type == "prefix_cache" else 0
+    _prefix_tpl_tokens = (chat_template_prefix_tokens(MODEL_PATH)
+                          if _dd_eff > 0 and (length_mix or dataset_path_input == "none")
+                          else 0)
     if length_mix:
         try:
             validate_mix_args(length_mix, length_mean, length_std, length_min, length_max,
                               repeat_rate, dataset_path_input, dataset_prefix_input,
                               test_accuracy, prefix_mode)
-            mix_summary = mix_plan_summary(length_mix, data_num, repeat_rate, seed)
+            mix_summary = mix_plan_summary(length_mix, data_num, repeat_rate, seed,
+                                           prefix_block_size=_dd_eff,
+                                           template_prefix_tokens=_prefix_tpl_tokens)
         except ValueError as exc:
             logging.error("[mix] %s", exc)
             sys.exit(1)
@@ -786,6 +825,7 @@ if __name__ == '__main__':
     logging.info(f"length_std: {length_std}")
     logging.info(f"length_min: {length_min}")
     logging.info(f"length_max: {length_max}")
+    logging.info(f"prefix_block_size: {prefix_block_size}")
 
     # 区分流式和非流式
     if test_type == "text":
@@ -806,6 +846,8 @@ if __name__ == '__main__':
         src_file_prefix,src_file_data = create_gsm8k_dataset(dataset_type, input_len, data_num, MODEL_PATH, DATASET_PATH, prefix_num, repeat_rate, seed,
                                                               length_mean, length_std, length_min, length_max,
                                                               length_mix=length_mix, prefix_mode=prefix_mode,
+                                                              prefix_block_size=_dd_eff,
+                                                              template_prefix_tokens=(_prefix_tpl_tokens if _dd_eff > 0 else None),
                                                               prefix_seed=args.prefix_seed)
     else:
         # 指定数据集路径逻辑
@@ -849,7 +891,8 @@ if __name__ == '__main__':
 
     # ── 多档运行期守卫：manifest 与 argv 一致 / 前缀/预热文件行数 ──
     if dataset_path_input != "none":
-        check_mix_manifest(src_file_data, dp, prefix_num, data_num, seed)
+        check_mix_manifest(src_file_data, dp, prefix_num, data_num, seed,
+                           prefix_block_size=prefix_block_size)
         if src_file_prefix:
             check_prefix_rows(src_file_prefix, dp, prefix_num, ordinary=ordinary_warmup)
 
