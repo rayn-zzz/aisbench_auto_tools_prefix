@@ -221,6 +221,61 @@ def _truncate_or_pad_text(tokenizer, text, target_len):
 
 MIX_WARMUP_NAME = "warmup.jsonl"
 _ORDINARY_WARMUP_SEED_OFFSET = 1000003
+_PREFIX_BLOCK_PROBE = "__AUTO_PREFIX_BLOCK_PROBE__"
+
+
+def chat_template_prefix_tokens(tokenizer_path, tokenizer=None):
+    """测量 chat template 在用户内容之前注入的固定 token 数（T）。
+
+    服务端 vLLM 走 chat completions 时，模板前缀（如 Qwen3.8 的 45 tokens）也在
+    prefix cache 的共享前缀内；prefix block 对齐必须把 T 计入。无 chat_template
+    / 调用失败返回 0（退化为仅对 client prefix 对齐，不阻断 legacy 路径）。
+    """
+    try:
+        tok = tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(tokenizer_path)
+        if not getattr(tok, "chat_template", None):
+            return 0
+        text = tok.apply_chat_template(
+            [{"role": "user", "content": _PREFIX_BLOCK_PROBE}],
+            tokenize=False, add_generation_prompt=True)
+        if not isinstance(text, str) or _PREFIX_BLOCK_PROBE not in text:
+            return 0
+        prefix_text = text.split(_PREFIX_BLOCK_PROBE, 1)[0]
+        ids = tok.encode(prefix_text, add_special_tokens=False)
+        return max(0, len(ids))
+    except Exception:  # noqa: BLE001 - 模板探测失败退化为 T=0
+        return 0
+
+
+def align_prefix_len(raw_len, input_len, block_size, template_prefix_tokens=0):
+    """把共享前缀长度就近对齐到有效 block 边界（含模板前缀偏移 T）。
+
+    默认 block_size<=0 时原样返回（legacy 兼容）。>0 时按（与甜点其它工具
+    “就近对齐”一致，避免粗 block 下总是向上虚高）：
+      aligned_total = round((raw_len + T) / block) * block
+      prefix_final  = aligned_total - T
+    返回客户端应生成的 prefix_len；越界（留不出 3 个唯一 token、前缀<=0
+    或低于半个 block 无法构造）抛 ValueError，由调用方 fail-loud（不静默
+    生成错位数据集）。
+    """
+    raw = int(raw_len)
+    block = int(block_size or 0)
+    if block <= 0 or raw <= 0:
+        return raw
+    tpl = max(0, int(template_prefix_tokens or 0))
+    total = raw + tpl
+    aligned_total = int(round(total / block)) * block
+    prefix = aligned_total - tpl
+    max_prefix = int(input_len) - 3
+    if prefix > max_prefix:
+        aligned_total -= block
+        prefix = aligned_total - tpl
+    if prefix <= 0 or prefix > max_prefix:
+        raise ValueError(
+            "prefix block 对齐失败: input_len=%d target=%d block=%d "
+            "template_prefix=%d -> prefix=%d（无法在留出 3 个唯一 token 内对齐）"
+            % (int(input_len), raw, block, tpl, prefix))
+    return int(prefix)
 
 
 def _ordinary_warmup_seed(seed):
@@ -257,8 +312,13 @@ def _build_ordinary_warmup_rows(tokenizer_path, tokenizer, lengths, warmup_rows,
 def create_multi_prefix_dataset(tokenizer_path: str, input_len: int, number: int, save_path, prefix_flag, dp, repeat_rate, seed, prefix_num,
                                 length_mean=None, length_std=None, length_min=None, length_max=None,
                                 length_mix=None, prefix_mode="per_tier", fixed_names=False,
+                                prefix_block_size=0, template_prefix_tokens=None,
                                 *, prefix_seed=None):
     base_name = os.path.basename(os.path.normpath(tokenizer_path))
+    block = max(0, int(prefix_block_size or 0))
+    if block > 0 and template_prefix_tokens is None:
+        template_prefix_tokens = chat_template_prefix_tokens(tokenizer_path)
+    tpl = max(0, int(template_prefix_tokens or 0)) if block > 0 else 0
     use_variable_length = (
         (length_mean is not None and length_std is not None)
         or (length_min is not None and length_max is not None)
@@ -270,7 +330,8 @@ def create_multi_prefix_dataset(tokenizer_path: str, input_len: int, number: int
     if length_mix:
         # 多档位（离散档位配比 + 逐档命中率）：per_tier 逐档独立前缀 / shared 单池截断
         return _create_mix_dataset(tokenizer_path, input_len, number, save_path, base_name, prefix_flag,
-                                   dp, repeat_rate, seed, prefix_num, length_mix, prefix_mode, fixed_names)
+                                   dp, repeat_rate, seed, prefix_num, length_mix, prefix_mode, fixed_names,
+                                   prefix_block_size=block, template_prefix_tokens=tpl)
 
     # ========== 普通数据集（无前缀）==========
     if prefix_flag == 0:
@@ -307,11 +368,16 @@ def create_multi_prefix_dataset(tokenizer_path: str, input_len: int, number: int
     # ========== 前缀数据集 ==========
     if use_variable_length:
         return _create_prefix_dataset_variable(tokenizer_path, input_len, number, save_path, base_name, dp, repeat_rate, seed, prefix_num,
-                                               length_mean, length_std, length_min, length_max)
+                                               length_mean, length_std, length_min, length_max,
+                                               prefix_block_size=block, template_prefix_tokens=tpl)
 
     # -------- 定长前缀数据集（原有逻辑）--------
     prefix_len = int(input_len * repeat_rate)
     ordinary_warmup = (repeat_rate < 1 and prefix_len <= 0)
+    if block > 0 and not ordinary_warmup and repeat_rate < 1 and prefix_len > 0:
+        prefix_len = align_prefix_len(prefix_len, input_len, block, tpl)
+        logging.info("  [prefix-block] block=%d template_prefix=%d -> prefix_len=%d"
+                     % (block, tpl, prefix_len))
     prefix_dataset = []
     prefix_path = ""
     if ordinary_warmup:
@@ -374,13 +440,21 @@ def create_multi_prefix_dataset(tokenizer_path: str, input_len: int, number: int
 
 
 def _create_prefix_dataset_variable(tokenizer_path, input_len, number, save_path, base_name, dp, repeat_rate, seed, prefix_num,
-                                    length_mean, length_std, length_min, length_max):
+                                    length_mean, length_std, length_min, length_max,
+                                    prefix_block_size=0, template_prefix_tokens=0):
     """变长前缀数据集生成：预采样长度 → 前缀池 → 逐条截断前缀/后缀并拼接"""
     rng = random.Random(seed)
 
     # 预采样每条数据的实际长度和公共前缀长度
     real_lens = [max(1, int(sample_target_length(rng, input_len, length_mean, length_std, length_min, length_max))) for _ in range(number)]
     common_lens = [max(0, min(rl, int(round(rl * repeat_rate)))) for rl in real_lens]
+    block = max(0, int(prefix_block_size or 0))
+    tpl = max(0, int(template_prefix_tokens or 0)) if block > 0 else 0
+    if block > 0 and repeat_rate < 1:
+        common_lens = [align_prefix_len(cl, rl, block, tpl) if cl > 0 else 0
+                       for cl, rl in zip(common_lens, real_lens)]
+        logging.info("  [prefix-block] block=%d template_prefix=%d -> common_lens 已按 block 对齐"
+                     % (block, tpl))
     max_common_len = max(common_lens) if common_lens else 0
 
     # 生成前缀池（统一最大公共长度，后续逐条截断）
@@ -568,12 +642,23 @@ def resolve_tier_h(item, default_h):
     return float(default_h) if h is None else float(h)
 
 
-def build_mix_plan(items, counts, seed, default_h):
+def _mix_tier_plen(L, h, prefix_block_size=0, template_prefix_tokens=0):
+    """档位原始前缀长度；开启 block 对齐时按 round((plen+T)/block)*block - T。"""
+    if h <= 0:
+        return 0
+    plen = max(0, min(L, int(round(L * h))))
+    block = int(prefix_block_size or 0)
+    if plen > 0 and block > 0:
+        plen = align_prefix_len(plen, L, block, template_prefix_tokens)
+    return plen
+
+
+def build_mix_plan(items, counts, seed, default_h, prefix_block_size=0, template_prefix_tokens=0):
     """seed 洗牌 + 最长档稳定置尾；返回 [(tier_idx, L, h, plen), ...]（Σ=Σcounts）。"""
     rows = []
     for idx, (item, n) in enumerate(zip(items, counts)):
         h = resolve_tier_h(item, default_h)
-        plen = 0 if h <= 0 else max(0, min(item["L"], int(round(item["L"] * h))))
+        plen = _mix_tier_plen(item["L"], h, prefix_block_size, template_prefix_tokens)
         rows.extend([(idx, item["L"], h, plen)] * n)
     rng = random.Random(seed)
     rng.shuffle(rows)
@@ -582,21 +667,30 @@ def build_mix_plan(items, counts, seed, default_h):
     return rows
 
 
-def mix_plan_summary(length_mix, data_num, default_h, seed):
+def mix_plan_summary(length_mix, data_num, default_h, seed, prefix_block_size=0, template_prefix_tokens=0):
     """解析 + 校验 + 分配 + 行序 + h_eff（单一真源；生成与 manifest 都读它）。"""
     items = parse_length_mix(length_mix, default_h)
     if len(items) > data_num:
         raise ValueError("档位数 %d > data_num %d（每档至少 1 条）" % (len(items), data_num))
     counts = allocate_counts(items, data_num)
-    rows = build_mix_plan(items, counts, seed, default_h)
+    rows = build_mix_plan(items, counts, seed, default_h,
+                          prefix_block_size=prefix_block_size,
+                          template_prefix_tokens=template_prefix_tokens)
     tiers = []
+    blk = max(0, int(prefix_block_size or 0))
+    tpl = max(0, int(template_prefix_tokens or 0)) if blk > 0 else 0
     for item, n in zip(items, counts):
         h = resolve_tier_h(item, default_h)
-        plen = 0 if h <= 0 else max(0, min(item["L"], int(round(item["L"] * h))))
+        plen = _mix_tier_plen(item["L"], h, prefix_block_size, template_prefix_tokens)
         if item["L"] < 4:
             raise ValueError("档位长度 %d < 4（需容纳 3 个唯一 token）" % item["L"])
         if h > 0:
-            if plen < 128:
+            eff_plen = plen + tpl if blk > 0 else plen
+            _min_eff = blk if blk > 0 else 128
+            if eff_plen < _min_eff:
+                if blk > 0:
+                    raise ValueError("档位 L=%d h=%g → 有效前缀 %d token < %d（不足 1 个 block）"
+                                     % (item["L"], h, eff_plen, _min_eff))
                 raise ValueError("档位 L=%d h=%g → 前缀 %d token < 128（不足 1 个 block）"
                                  % (item["L"], h, plen))
             if plen + 3 > item["L"]:
@@ -614,20 +708,30 @@ def _mix_tag(tiers, h_eff, prefix_mode):
 
 
 def _create_mix_dataset(tokenizer_path, input_len, number, save_path, base_name, prefix_flag,
-                        dp, repeat_rate, seed, prefix_num, length_mix, prefix_mode, fixed_names):
+                        dp, repeat_rate, seed, prefix_num, length_mix, prefix_mode, fixed_names,
+                        prefix_block_size=0, template_prefix_tokens=0):
     """多档位数据集生成（prefix_flag=0 表示普通集：离散档位、无前缀）。"""
     if prefix_mode not in _MIX_PREFIX_MODE:
         raise ValueError("prefix_mode 非法: %r（per_tier/shared）" % (prefix_mode,))
     if repeat_rate >= 1:
         raise ValueError("length_mix 与 repeat_rate>=1 互斥（repeat_rate>=1 会把数据集折叠成前缀行）")
-    summary = mix_plan_summary(length_mix, number, repeat_rate, seed)
+    block = max(0, int(prefix_block_size or 0))
+    if prefix_flag == 0:
+        # 普通数据集（无前缀）不做 prefix block 对齐
+        block = 0
+    tpl = max(0, int(template_prefix_tokens or 0)) if block > 0 else 0
+    summary = mix_plan_summary(length_mix, number, repeat_rate, seed,
+                               prefix_block_size=block, template_prefix_tokens=tpl)
     tiers, rows, h_eff = summary["tiers"], summary["rows"], summary["h_eff"]
     tag = _mix_tag(tiers, h_eff, prefix_mode)
-    logging.info("[多档位] %s  mode=%s  档位数=%d  h_eff=%.4f"
-                 % (length_mix, prefix_mode, len(tiers), h_eff))
+    logging.info("[多档位] %s  mode=%s  档位数=%d  h_eff=%.4f%s"
+                 % (length_mix, prefix_mode, len(tiers), h_eff,
+                    ("  prefix_block=%d template_prefix=%d" % (block, tpl)) if block > 0 else ""))
+    _mod_n = block if block > 0 else 128
     for t in tiers:
-        logging.info("  档位 L=%d pct=%g h=%g → prefix_len=%d count=%d (mod128=%d)"
-                     % (t["L"], t["pct"], t["h"], t["plen"], t["count"], t["plen"] % 128))
+        logging.info("  档位 L=%d pct=%g h=%g → prefix_len=%d count=%d (mod%d=%d)"
+                     % (t["L"], t["pct"], t["h"], t["plen"], t["count"], _mod_n,
+                        t["plen"] % _mod_n))
 
     # ---- 普通数据集（无前缀）：离散档位 + 无前缀 ----
     if prefix_flag == 0:

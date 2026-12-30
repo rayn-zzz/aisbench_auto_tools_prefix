@@ -97,6 +97,7 @@ POD_INFO = []
 | --prefix_mode | str | `per_tier`（默认，每档独立前缀池）/ `shared`（单池+逐行截断）；仅 `--length_mix` 时生效；**同时影响 `--prefix_num` 语义**：per_tier=每档种类数，shared=全局种类数 |
 | --generate-only | bool | 只生成数据集并打印 `dataset=/prefix=/h_eff=`（普通预热另打印 `warmup=`）后退出（不预热/不压测）；配合 `--dataset-out`，按内容签名幂等（未变化则秒级跳过） |
 | --dataset-out | str | `--generate-only` 的输出目录（固定名 `full.jsonl`/`prefix.jsonl`，普通预热为 `full.jsonl`/`warmup.jsonl`，附 `manifest.json`） |
+| --prefix_block_size | int | 可选（默认 `0`=关闭/保持 legacy 精确长度）：显式传入有效 KV block 大小（如 Qwen3.8-27B hybrid 模型为 `896`，普通模型 `128`）时，把服务端有效共享前缀（含 chat template 前缀 token 偏移 `T`）**就近对齐**到该 block 边界（`round((prefix_len+T)/block)*block - T`）；`--length_mix` 逐档、变长逐行同样对齐；`repeat_rate>=1`（整份前缀数据集特例）和外部数据集不改写。`0` 时行为与旧版本逐字节兼容 |
 | --reset_corpus | bool | 压测前清理数据集已使用记录（picked_ids.txt），默认 false |
 
 ### ※ 数据集生成逻辑

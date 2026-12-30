@@ -63,7 +63,7 @@ class _FakeTokenizer:
         return "".join("a" if int(i) == 1 else chr(0x1000 + int(i)) for i in ids)
 
 
-def _fake_create_dataset(tokenizer_path, input_len, number, prefix_flag):
+def _fake_create_dataset(tokenizer_path, input_len, number, prefix_flag, **kwargs):
     n = int(input_len)
     if int(prefix_flag) == 1 and n >= 1:
         # 前缀池要求"内容不同"：末位换成唯一字符（长度不变，token 数仍为 n）
@@ -288,10 +288,11 @@ class TestGenerateOnly(unittest.TestCase):
         gd.AutoTokenizer, gd.create_dataset = self._orig
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _run(self, spec, mode="per_tier", repeat_rate=0.75, reset=False):
+    def _run(self, spec, mode="per_tier", repeat_rate=0.75, reset=False, prefix_block_size=0):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = self.t.do_generate_only(spec, self.tmp, 4096, 20, 4, 1, repeat_rate, 7, mode, reset)
+            rc = self.t.do_generate_only(spec, self.tmp, 4096, 20, 4, 1, repeat_rate, 7, mode, reset,
+                                         prefix_block_size=prefix_block_size)
         return rc, buf.getvalue()
 
     def test_first_generate_then_sig_hit_skips(self):
@@ -361,6 +362,86 @@ class TestGenerateOnly(unittest.TestCase):
         self.assertNotIn("warmup_mode", data)
         self.assertNotIn("warmup_num", data)
         self.assertTrue(data["prefix"].endswith("prefix.jsonl"))
+        # legacy（prefix_block_size=0）不得新增 block 字段，保持旧 manifest 契约
+        self.assertNotIn("prefix_block_size", data)
+        self.assertNotIn("prefix_template_tokens", data)
+
+    def test_prefix_block_align_manifest_and_sig(self):
+        spec = "8192:50:0.5,16384:50:0.25"
+        rc, out = self._run(spec, prefix_block_size=896)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(self.tmp, "manifest.json"), encoding="utf-8") as stream:
+            data = json.load(stream)
+        self.assertEqual(data["prefix_block_size"], 896)
+        self.assertEqual(data["prefix_template_tokens"], 0)
+        # tiers plen 必须按 align_prefix_len 对齐
+        for t in data["tiers"]:
+            raw = int(round(t["L"] * t["h"]))
+            self.assertEqual(t["plen"], gd.align_prefix_len(raw, t["L"], 896, 0))
+        # block 不同 → sig 不同（强制重生成）
+        rc2, _ = self._run(spec, prefix_block_size=128)
+        self.assertEqual(rc2, 0)
+        with open(os.path.join(self.tmp, "manifest.json"), encoding="utf-8") as stream:
+            data2 = json.load(stream)
+        self.assertNotEqual(data["sig"], data2["sig"])
+        self.assertEqual(data2["prefix_block_size"], 128)
+
+
+class TestPrefixBlockAlign(unittest.TestCase):
+    def test_align_with_template_prefix_nearest(self):
+        # Qwen3.8-27B：target=58982, T=45, block=896 → (58982+45)=59027 → 就近 66*896=59136
+        self.assertEqual(gd.align_prefix_len(58982, 65536, 896, 45), 59136 - 45)
+        self.assertEqual(gd.align_prefix_len(58982, 65536, 896, 0), 59136)
+        # 就近而非向上：3072+45=3117 距 3*896=2688 更近（不是 ceil 的 3539）
+        self.assertEqual(gd.align_prefix_len(3072, 4096, 896, 45), 2688 - 45)
+        # legacy block=0 原样
+        self.assertEqual(gd.align_prefix_len(58982, 65536, 0, 45), 58982)
+        # 对齐后放不下 3 个唯一 token / 低于半 block → fail-loud
+        with self.assertRaises(ValueError):
+            gd.align_prefix_len(100, 512, 896, 45)
+        with self.assertRaises(ValueError):
+            gd.align_prefix_len(50, 512, 896, 0)
+
+    def test_mix_effective_prefix_min_128_with_template(self):
+        # block=128、T=45 时 client plen=83 但有效共享=128（1 block）应合法
+        summ = gd.mix_plan_summary("1024:100:0.1", 10, 0.5, 1,
+                                    prefix_block_size=128, template_prefix_tokens=45)
+        t = summ["tiers"][0]
+        self.assertEqual(t["plen"] + 45, 128)
+
+    def test_mix_custom_block_64_allowed(self):
+        # 自定义 block=64 时 1 个 block 有效前缀 64 不应被硬编码 128 误杀
+        summ = gd.mix_plan_summary("1024:100:0.1", 10, 0.5, 1,
+                                    prefix_block_size=64, template_prefix_tokens=0)
+        self.assertEqual(summ["tiers"][0]["plen"], 128)  # 102 -> 就近 2*64=128
+        summ2 = gd.mix_plan_summary("1024:100:0.04", 10, 0.5, 1,
+                                     prefix_block_size=64, template_prefix_tokens=0)
+        self.assertEqual(summ2["tiers"][0]["plen"], 64)
+
+    def test_chat_template_prefix_tokens_fake(self):
+        class _Tok:
+            chat_template = "dummy"
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+                return "PRE:" + messages[0]["content"] + ":POST"
+            def encode(self, text, add_special_tokens=False):
+                return list(text)
+        self.assertEqual(gd.chat_template_prefix_tokens("x", tokenizer=_Tok()), 4)
+
+
+class TestFixedBlockAlign(_MixBase):
+    def test_fixed_single_tier_align_and_legacy(self):
+        prefix_path, _ = gd.create_multi_prefix_dataset(
+            "fake-tokenizer", 1024, 5, self.tmp, 1, 2, 0.3, 7, 1,
+            prefix_block_size=384)
+        self.assertTrue(os.path.basename(prefix_path).startswith("prefix-GSM8K-in384-"), prefix_path)
+        with open(prefix_path, encoding="utf-8") as stream:
+            rows = [json.loads(line)["question"] for line in stream]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(len(r) == 384 for r in rows))
+        # 默认 block=0：legacy int(1024*0.3)=307 保持不变
+        legacy_path, _ = gd.create_multi_prefix_dataset(
+            "fake-tokenizer", 1024, 5, self.tmp, 1, 2, 0.3, 7, 1)
+        self.assertTrue(os.path.basename(legacy_path).startswith("prefix-GSM8K-in307-"), legacy_path)
 
 
 if __name__ == "__main__":
