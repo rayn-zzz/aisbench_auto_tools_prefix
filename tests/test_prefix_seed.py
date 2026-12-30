@@ -100,7 +100,8 @@ class PrefixSeedTest(unittest.TestCase):
         for flags in (("--dataset_type", "normal"), ("--dataset", "input.jsonl"),
                       ("--prefix_num", "2"), ("--repeat_rate", "0.9"),
                       ("--length_min", "1", "--length_max", "8"),
-                      ("--length_mean", "8", "--length_std", "1"), ("--reset_corpus",)):
+                      ("--length_mean", "8", "--length_std", "1"),
+                      ("--length_mix", "8192:100"), ("--reset_corpus",)):
             with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as error:
                     self.parse("--prefix_seed", "42", *flags)
